@@ -27,6 +27,7 @@ Environment settings, shared:
 """
 from pathlib import Path
 import platform
+import re
 import shutil
 import shlex
 import sys
@@ -602,6 +603,25 @@ def nvcc_supported_archs( nvcc: str | None ) -> tuple:
     return _supported[ nvcc ]
 
 
+_versions = {}
+
+
+def nvcc_version( nvcc: str | None ) -> tuple:
+    """`( major, minor )` of this nvcc ( `release 13.0` in `--version` ), `( 0, 0 )` when it cannot be asked."""
+    if nvcc not in _versions:
+        found = ( 0, 0 )
+        if nvcc is not None:
+            try:
+                r = subprocess.run( [ nvcc, "--version" ], capture_output = True, text = True, timeout = 60 )
+                m = re.search( r"release (\d+)\.(\d+)", r.stdout )
+                if m:
+                    found = ( int( m.group( 1 ) ), int( m.group( 2 ) ) )
+            except ( OSError, subprocess.SubprocessError ):
+                pass
+        _versions[ nvcc ] = found
+    return _versions[ nvcc ]
+
+
 def find_nvcc() -> str | None:
     """`nvcc`: `SDOT_NVCC`, then the one from the pip package `nvidia-cuda-nvcc` (the same toolkit as
     Jax's CUDA plugin, and a compiler with nothing installed on the machine), then
@@ -707,11 +727,21 @@ class Nvcc( Compiler ):
         else:
             arch_flags = [ f"-gencode=arch=compute_{ a[ 3: ] },code=sm_{ a[ 3: ] }" for a in archs ]
             arch_flags.append( f"-gencode=arch=compute_{ archs[ -1 ][ 3: ] },code=compute_{ archs[ -1 ][ 3: ] }" )
-        return [ "-std=c++20", f"-ccbin={ self.host.cxx }", *arch_flags, "-O3", *defines,
+        return [ "-std=c++20", f"-ccbin={ self.host.cxx }", *arch_flags, "-O3", *defines, *self.split_flags(),
                  "--expt-relaxed-constexpr", "--extended-lambda", "--Werror", "cross-execution-space-call",
                  f"--cudart={ self.cudart }", *( [ "--compress-mode=size" ] if self.compress else [] ),
                  "-Xcompiler", ",".join( host_flags ),
                  *( [ "-lineinfo" ] if os.environ.get( "LOOM_LINEINFO" ) else [] ) ]
+
+    def split_flags( self ) -> list:
+        """`--split-compile=0`: cicc and ptxas spread the optimisation of ONE unit over the cores ( nvcc >= 12.1 ). A unit of a
+        few hundred `__global__` functions is otherwise compiled on a single thread, ptxas taking most of it: measured 432 -> 154 s
+        on a large unit, with no measurable change of the run time of what it makes. `LOOM_CUDA_SPLIT_COMPILE`: the number of
+        threads ( `0`, the default: what the machine has; `1`: off )."""
+        n = env.var( "CUDA_SPLIT_COMPILE", "0" )
+        if n == "1" or nvcc_version( self.nvcc ) < ( 12, 1 ):
+            return []
+        return [ f"--split-compile={ n }" ]
 
     @property
     def build_signature( self ) -> str:

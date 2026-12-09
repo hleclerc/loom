@@ -103,6 +103,21 @@ Four names are settings of the call, not arguments of the kernel:
 | `batch_alignment` | the alignment of the batch dimension in memory |
 | `has_dynamic_capacity = False` | no output has a count the kernel decides: under a trace, the check for an overflow is skipped |
 
+### Bringing an argument up to date
+
+An object may keep a derived member stale on purpose: a setter that would otherwise redo an expensive table every time, when
+most calls never read it. Its class then defines `ffi_before_call( self )`, which `loom.ffi_call` calls on each top-level
+argument ( the value inside `out`, `mutable` or `scratch` too ) before reading it. The hook redoes what is stale and rebinds the
+members; it is the object, not the kernel, that knows which calls need them.
+
+```python
+class Table:
+    def ffi_before_call( self ):
+        if self._stale:
+            self.summary = summarize( self.values )   # a call of its own
+            self._stale = False
+```
+
 ## In C++: the groups
 
 `args` holds one group per role, and each argument under its Python name:

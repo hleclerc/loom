@@ -460,9 +460,11 @@ class _Graph:
             worked = "no work to do" not in out
             if r.returncode:
                 # in the exception, not printed: whoever calls us may have silenced stdout
-                raise RuntimeError( f"ninja failed ({ r.returncode }) on { targets }\n{ out }" )
+                from .mirror import readable
+                raise RuntimeError( f"ninja failed ({ r.returncode }) on { targets }\n{ readable( out ) }" )
             if worked:
-                print( out, end = "", flush = True )
+                from .mirror import readable
+                print( readable( out ), end = "", flush = True )
             return worked
 
 
@@ -554,7 +556,8 @@ class Build:
         `shared` (the default): the unit has dependents, the same `.o` serves all the kernels that
         ask for it, so it lives in the COMMON graph. `shared = False`: the object belongs to nobody
         else (a kernel's generated source), it lives in the own directory and goes away with it."""
-        src = Path( src ).resolve()
+        from .mirror import compile_path
+        src = compile_path( Path( src ).resolve() )         # ( a hand-written source: its copy, `mirror.py` )
         from .externals import external_defines
         # an external's macros go where its headers do: not to a unit that says which roots it takes ( the runtime )
         defines = { **( external_defines( self.externals ) if include_only is None else {} ), **dict( defines or {} ) }
@@ -598,7 +601,17 @@ class Build:
     def unit_library( self, src: Path, defines: dict, runtime: Path ) -> Path:
         """The domain unit `src` compiled with `defines`, as a shared library of the common graph: one per (source,
         defines, compiler), linked by every kernel that names it (see `make_library`). A unit that is an `FfiModule` with
-        `needs` links those units too (`<stem>.needs.json` beside it); `self.unit_needs` says which."""
+        `needs` links those units too (`<stem>.needs.json` beside it); `self.unit_needs` says which.
+
+        An `FfiModule` a registered catalogue holds for this device is not compiled: its library there is linked
+        ( `catalogue.lookup_unit`; it finds what it needs beside itself )."""
+        from .generated_headers import include_root
+        if Path( src ).parent == include_root() / "loom_modules":
+            from .catalogue import lookup_unit
+            held = lookup_unit( Path( src ).stem, self.device )
+            if held is not None:
+                self.unit_needs[ held ] = []
+                return held
         private = Path( src ).with_name( Path( src ).stem + ".d" )          # the headers of an `FfiModule` (`files`)
         obj = self.object( src, defines, include_first = [ private ] if private.is_dir() else [] )
         sidecar = Path( src ).with_name( Path( src ).stem + ".needs.json" )
@@ -616,7 +629,8 @@ class Build:
         """`libloom_runtime` for this compiler: the process's thread queue, and everything
         the kernels share without having to recompile it. One per compiler signature, in the
         common graph -- it is the very example of a target with dependents."""
-        objects = [ self.object( src, include_only = [ loom_include_root() ] ) for src in runtime_sources() ]
+        from . import compile_roots
+        objects = [ self.object( src, include_only = [ compile_roots()[ 0 ] ] ) for src in runtime_sources() ]
         # named after its objects, which name their sources and roots: another checkout of loom has
         # its own runtime, and the two never rewrite each other's file
         return self.shared_library(
@@ -643,13 +657,18 @@ class Build:
         So the fast path never rebuilds more than ninja, and says "up to date" only when every
         file ninja would have compared is exactly as it was when ninja last said so.
         `LOOM_VERIFY_FAST_PATH=1` runs ninja behind it and fails if the two disagree."""
+        from .mirror import in_sync
+        with in_sync():
+            self._run( targets )
+
+    def _run( self, targets: list ):
         if self.own is self.common:
             self.common.run( targets )
             return
         stamp_path = self.own.root / "ninja" / "fast.stamp"
         declared = self._declared()
         if not force_build() and self._stamp_matches( stamp_path, declared ):
-            if not verify_fast_path():
+            if not verify_fast_path() or self._without_objects():
                 return
             worked = self.common.run( list( self.common.edges ) ) | self.own.run( targets )
             if worked:
@@ -691,7 +710,7 @@ class Build:
             deps = closure( self.own, objs )
             needs = { i for e in self.own.edges.values() for i in e[ "implicit" ] if os.path.isabs( i ) }
             final = kernels_root() / self.own.root.name           # built in a staging directory, published there
-            cache_journal.record_create( final, [ final ], needs = needs, deps = { f for fs in deps.values() for f in fs },
+            cache_journal.record_create( final, [ final ], needs = needs, intermediate = [ final / o for o in objs if not os.path.isabs( o ) ], deps = { f for fs in deps.values() for f in fs },
                                          cost_s = own_s, size_of = self.own.root )
 
     def _declared( self ) -> str:
@@ -706,8 +725,19 @@ class Build:
             return False
         if old.get( "declared" ) != declared or not old.get( "outputs" ):
             return False
-        return all( k is not None and _stat_key( os.path.join( self.own.root, f ) ) == k
+        # An object of the kernel's own may be gone ( `cache_journal`: what it can be rid of first ): the library it went into is
+        # there, as everything it was made from is. Not one of the common graph: its library has other kernels.
+        own = { o for o in self.own.edges if o.endswith( ".o" ) and not os.path.isabs( o ) }
+        def unmoved( f, k ):
+            now = _stat_key( os.path.join( self.own.root, f ) )
+            return now == k or ( now is None and f in own )
+        return all( k is not None and unmoved( f, k )
                     for files in ( old[ "outputs" ], old.get( "deps", {} ) ) for f, k in files.items() )
+
+    def _without_objects( self ) -> bool:
+        """Whether objects of the kernel's own are gone: ninja would make them again, for nothing."""
+        return any( o.endswith( ".o" ) and not os.path.isabs( o ) and not os.path.exists( os.path.join( self.own.root, o ) )
+                    for o in self.own.edges )
 
     def _write_stamp( self, path, declared, targets ):
         """Records the state ninja has just validated. Refused (silently: the next run asks ninja
@@ -742,5 +772,8 @@ class Build:
 
 
 def runtime_sources() -> list:
-    """The sources of `libloom_runtime` (`cpp/runtime/*.cpp`, next to this package)."""
-    return sorted( ( Path( __file__ ).resolve().parents[ 1 ] / "cpp" / "runtime" ).glob( "*.cpp" ) )
+    """The sources of `libloom_runtime` (`cpp/runtime/*.cpp`, next to this package; compiled from their copy, `mirror.py`)."""
+    from .mirror import mirror_of
+    cpp = Path( __file__ ).resolve().parents[ 1 ] / "cpp"
+    mirror_of( cpp, "loom-cpp" )
+    return sorted( ( cpp / "runtime" ).glob( "*.cpp" ) )

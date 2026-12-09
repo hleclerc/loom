@@ -375,6 +375,20 @@ class JaxOperations:
 
         prefix = name + "_"
 
+        # an EAGER call of a form already analysed is REPLAYED ( see `JaxCallPlan` ): no analysis, no rendering, the same
+        # handler. A code with a backward only out of any trace: inside one, its `custom_vjp` is part of what is traced
+        from . import JaxCallPlan
+        plan_key, plan, leaves = None, None, None
+        if len( kernels ) == 1 or _trace_state_clean():
+            plan_key, plan, leaves = JaxCallPlan.find(
+                name, kernels, kwargs, ( output_attributes, scratch_attributes, input_exceptions, output_capacities, groups, output_exceptions ),
+                device, nb_items, batch_alignment, has_dynamic_capacity, failures )
+        if plan:
+            analyse = lambda: _analysis( kwargs, device, output_attributes, output_capacities, output_exceptions, input_exceptions,
+                                         batch_alignment, scratch_attributes, groups, name, nb_items, failures )
+            if JaxCallPlan.replay( plan, leaves, device, code, analyse ):
+                return returned( returns )
+
         output_capacities = dict( output_capacities )   # ours to grow: the caller's dict is not ours to touch
         # inside a `loom.jit` being traced: this call site's capacities, grown by what earlier runs learned
         from . import JaxWatch
@@ -382,9 +396,10 @@ class JaxOperations:
         if watch is not None:
             rank = watch.site( name )
             JaxWatch.apply_learned( watch, name, rank, output_capacities )
+        grown = False
         while True:
-            ca = CallArgsAnalysis( kwargs, device, output_attributes, output_capacities, output_exceptions, input_exceptions, batch_alignment, scratch_attributes, groups, name, nb_items )
-            ca.errors.call_name, ca.errors.failure_messages = name, dict( failures or {} )
+            ca = _analysis( kwargs, device, output_attributes, output_capacities, output_exceptions, input_exceptions, batch_alignment,
+                            scratch_attributes, groups, name, nb_items, failures )
             jax_ffi_call( code, ca, device, prefix )
 
             overflows = ca.capacity_overflows()
@@ -409,6 +424,8 @@ class JaxOperations:
                 return returned( returns )
 
             if not overflows:
+                if plan is False and not grown:
+                    JaxCallPlan.record( plan_key, code, ca, leaves, device, prefix, failures )
                 return returned( returns )
 
             # `SDOT_DEBUG_CAPACITY=1`: what the kernel REALLY asked for, round by round. A
@@ -422,6 +439,7 @@ class JaxOperations:
 
             for path, wanted, capacity in overflows:
                 output_capacities[ path ] = max( wanted, 2 * capacity )
+            grown = True
 
     @staticmethod
     def default_device_for( ftype ):
@@ -483,6 +501,23 @@ class JaxOperations:
         # `jax_enable_x64` does just above. A tensor that names its device explicitly is not
         # affected ( `jax_default_device` only applies to the default ).
         jax.config.update( "jax_default_device", device.driver_version )
+
+def _analysis( kwargs, device, output_attributes, output_capacities, output_exceptions, input_exceptions, batch_alignment,
+               scratch_attributes, groups, name, nb_items, failures ):
+    ca = CallArgsAnalysis( kwargs, device, output_attributes, output_capacities, output_exceptions, input_exceptions, batch_alignment,
+                           scratch_attributes, groups, name, nb_items )
+    ca.errors.call_name, ca.errors.failure_messages = name, dict( failures or {} )
+    return ca
+
+
+def _trace_state_clean() -> bool:
+    """no Jax transformation being traced around us ( a code with a backward is replayed only then )"""
+    try:
+        from jax._src.core import trace_state_clean
+        return trace_state_clean()
+    except Exception:
+        return False
+
 
 def _has_tracer( data ) -> bool:
     if isinstance( data, jax_core.Tracer ):

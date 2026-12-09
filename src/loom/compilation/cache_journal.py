@@ -10,6 +10,8 @@ OWN journal, `<cache>/errand-cache-journal/<host>-<pid>-<start>.jsonl`, and neve
   knows, and the `.py` that built its `FfiCode` ( `FfiCode.origin`, and what `depends_on =` adds ) -- a kernel whose code
   changed in Python has another name, and the old one is only found dead through that file. Its `needs`: the shared
   libraries it links.
+* a kernel's INTERMEDIATES: its own objects, which can go alone ( errand's ADR 0039: not used for two weeks ) -- the fast path
+  serves a kernel whose objects are gone as long as all else is as ninja left it, and ninja makes them again if not.
 * a SHARED entry per domain unit and runtime ( `units/…`, `runtime/…`, with their objects ), which goes once no kernel
   left needs it.
 * the USES: the kernels this process loaded, once, when it ends.
@@ -17,7 +19,8 @@ OWN journal, `<cache>/errand-cache-journal/<host>-<pid>-<start>.jsonl`, and neve
   a machine as it is, `apptainer:<image>` in a container ), so that a purge judges only what it sees as the build saw it.
 
 Nothing is written when the build directory is not under the cache root ( an explicit `LOOM_BUILD_DIR` ): nobody keeps
-it. The objects of a kernel are not declared as intermediates: the fast path would rebuild a kernel whose `.o` is gone.
+it. The objects of the units and of the runtime are not declared as intermediates: made again, they would be newer than every
+kernel that links them.
 """
 import atexit
 import contextlib
@@ -120,8 +123,9 @@ def _write( line: dict ):
         pass
 
 
-def record_create( entry, products, needs = (), deps = (), cost_s = 0.0, shared = False, size_of = None ):
-    """`entry` ( a path under the cache ) was built: what it is made of, needs, depends on, cost. Paths are absolute;
+def record_create( entry, products, needs = (), deps = (), cost_s = 0.0, shared = False, size_of = None, intermediate = () ):
+    """`entry` ( a path under the cache ) was built: what it is made of, needs, depends on, cost; `intermediate`: what of it can go
+    alone. Paths are absolute;
     `size_of`: where its bytes are now, when it is not published yet ( a kernel's staging directory )."""
     if root() is None:
         return
@@ -132,7 +136,8 @@ def record_create( entry, products, needs = (), deps = (), cost_s = 0.0, shared 
     # the Python a kernel is generated from is its own: a shared library ( the runtime, a domain unit ) is the same whichever
     # kernel had it built
     deps = { str( d ): rec for d in { *deps, *( () if shared else _declared.get() ) } for rec in [ _dep( d ) ] if rec is not None }
-    _write( { "op": "create", "entry": key, "product": products, "intermediate": [],
+    _write( { "op": "create", "entry": key, "product": products,
+              "intermediate": [ p for p in ( _rel( p ) for p in intermediate ) if p is not None ],
               "needs": [ n for n in ( _rel( n ) for n in needs ) if n is not None ], "shared": bool( shared ),
               "size": _size( size_of ) if size_of is not None else sum( _size( root() / p ) for p in products ),
               "cost_s": round( float( cost_s ), 3 ),
@@ -153,6 +158,30 @@ def _at_exit():
     if not os.environ.get( "ERRAND_CACHES" ):
         with contextlib.suppress( Exception ):
             compact_if_many()
+
+
+def last_uses() -> dict:
+    """`{ kernel: when it was last used or built, as a time }`, as the cache's manifest and its journals say."""
+    r = root()
+    out = {}
+    if r is None:
+        return out
+    def said( entry, at ):
+        with contextlib.suppress( ValueError, TypeError ):
+            t = datetime.strptime( at, "%Y-%m-%dT%H:%M:%SZ" ).replace( tzinfo = timezone.utc ).timestamp()
+            if "/kernels/" in entry:
+                name = entry.rsplit( "/", 1 )[ -1 ]
+                out[ name ] = max( t, out.get( name, 0 ) )
+    with contextlib.suppress( OSError, ValueError ):
+        for entry, e in json.loads( ( r / MANIFEST ).read_text() ).get( "entries", {} ).items():
+            said( entry, e.get( "used" ) )
+    with contextlib.suppress( OSError ):
+        for j in sorted( ( r / JOURNALS ).iterdir() ):
+            with contextlib.suppress( OSError ):
+                for l in _read_journal( j, 0 )[ 0 ]:
+                    for entry in [ l.get( "entry" ) ] if l.get( "op" ) == "create" else l.get( "entries", [] ):
+                        said( str( entry ), l.get( "at" ) )
+    return out
 
 
 def _read_journal( path, start ):

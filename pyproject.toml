@@ -7,6 +7,7 @@ name = "loom-ffi"
 version = "2026.11.08.1"
 requires-python = ">=3.10"
 dependencies = [
+    "errand-lib",      # where its cache goes, what a run says: errand itself need not be there
     "numpy",
     "ninja",
 ]

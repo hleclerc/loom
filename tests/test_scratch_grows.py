@@ -61,6 +61,7 @@ if test( "a_scratch_that_overflows_grows_in_the_call" ):
 
 if test( "a_scratch_grows_under_jit" ):
     need( "cpu" )
+    need( "jax" )           # a `jax.jit` around the call: the Jax driver's
     import jax
     # the same, compiled: Python cannot run the call again here, the handler does
     def f( x ):

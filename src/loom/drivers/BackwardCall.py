@@ -210,6 +210,10 @@ def call_backward( code, ca, device, prefix, inputs, outputs,
 
     for group, member, path, arg in flat_args:
         if not hasattr( arg, "inst" ):
+            # an ATTRIBUTE ( a bare `int`, `CallArg_Attr` ): the same value in the backward, which reads it as the forward did --
+            # nothing to differentiate, no residual to thread
+            if hasattr( arg, "value" ) and hasattr( arg, "jax_attrs" ):
+                _place( group, member, path, int( arg.value ) )
             continue
         # SCRATCH: the backward gets a FRESH writable buffer under the same name (an output of the
         # backward call), NOT the forward's transient per-thread values as a residual. The body

@@ -52,7 +52,7 @@ class TorchAdapter( PointerAdapter ):
         return isinstance( x, torch.Tensor ) and x.dim() > 0 and not x.is_contiguous()
 
     def signature( self, x ):
-        """The FORM of `x` for a call plan ( `CallPlan.key_of` ): a plain tensor's dtype, shape, strides and device; `None` for
+        """The FORM of `x` for a call plan ( `CallForm.form` ): a plain tensor's dtype, shape, strides and device; `None` for
         anything else ( a subclass -- a `vmap`'s batched tensor --, a meta tensor, a value to convert )."""
         if type( x ) is not torch.Tensor or x.is_meta:
             return None

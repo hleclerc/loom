@@ -5,7 +5,8 @@ from errand import test
 from loom.testing import need, host
 
 # THE CPU THREAD POOL ( `cpp/runtime/cpu_thread_pool.cpp` ), from inside a kernel: the real runtime library every kernel links.
-# The virtual threads of a launch are CLAIMED by whoever is free, the caller included, and a launch must neither run one twice
+# Each worker runs its own virtual threads first, then takes those still free ( affinity, then stealing: the default; plain claiming
+# with `SDOT_AFFINE_THREADS=0`, read once per process ), the caller included, and a launch must neither run one twice
 # nor return before all are done -- whatever the sizes, whoever launches, and however late a sleeping worker wakes into the next
 # launch ( the race that made a worker claim a slot past the end of the last launch with the size of the next one: run twice, and
 # the caller waited forever ).
@@ -70,3 +71,49 @@ if test( "every_virtual_thread_runs_once" ):
     # ( milliseconds when the caller waited for sleeping workers; a few µs to a few tens now -- a loose bound for loaded machines )
     worst = float( host( worst_us.raw ).reshape( -1 )[ 0 ] )
     assert worst < 1500, worst
+
+
+# THE SAME STRESS UNDER THREADSANITIZER, in both modes of the pool ( the mode is read once per process: one program per mode ). A race
+# shows here long before it crashes: the first version of the affine mode read the job of a launch before winning a slot of it, a late
+# worker got the job of a finished launch, and sdot's tests crashed once in a while -- `every_virtual_thread_runs_once` never failed,
+# TSan reported ~30 races on every run. A standalone program built from the runtime's source: a kernel cannot be built with TSan.
+_TSAN_MAIN = r"""
+#include <loom/support/kernels/CpuThreadPool.h>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <random>
+#include <thread>
+#include <vector>
+int main() {
+""" + _STRESS.replace( "NB_LAUNCHES", "300" ) \
+             .replace( "args.outputs.nb_failures.fill_with( queue, double( failures.load() ) );", 'std::printf( "failures %ld\\n", failures.load() );' ) \
+             .replace( "args.outputs.worst_us.fill_with( queue, worst );", "(void) worst;" ) + "\n}\n"
+
+
+if test( "no_race_under_thread_sanitizer" ):
+    import os, subprocess, tempfile
+    from pathlib import Path
+    from errand import skip
+    from loom.compilation.Compiler import find_host_cxx, sysroot_flags
+    need( "cpu" )
+    cxx = find_host_cxx()
+    if os.name == "nt" or cxx is None:
+        skip( "no ThreadSanitizer here ( Windows, or no C++ compiler )" )
+    root = Path( loom.__file__ ).parent
+    with tempfile.TemporaryDirectory() as tmp:
+        src, exe = Path( tmp ) / "stress.cpp", Path( tmp ) / "stress"
+        src.write_text( _TSAN_MAIN )
+        r = subprocess.run( [ cxx, "-std=c++20", "-O1", "-g", "-fsanitize=thread", *sysroot_flags( cxx ), f"-I{ root / 'include' }",
+                              str( src ), str( root / "cpp" / "runtime" / "cpu_thread_pool.cpp" ), "-o", str( exe ), "-pthread" ],
+                            capture_output = True, text = True )
+        if r.returncode != 0:
+            if "sanitize" in r.stderr or "tsan" in r.stderr:
+                skip( f"{ cxx } cannot build with -fsanitize=thread", hint = r.stderr.strip().splitlines()[ -1 ][ :200 ] )
+            raise AssertionError( r.stderr[ -3000: ] )
+        for affine in ( "1", "0" ):
+            env = { **os.environ, "SDOT_AFFINE_THREADS": affine, "SDOT_NB_THREADS": "8", "TSAN_OPTIONS": "halt_on_error=1 exitcode=66" }
+            r = subprocess.run( [ str( exe ) ], env = env, capture_output = True, text = True, timeout = 600 )
+            out = r.stdout + r.stderr
+            assert "ThreadSanitizer" not in out and r.returncode == 0, f"SDOT_AFFINE_THREADS={ affine }, exit { r.returncode }:\n{ out[ -3000: ] }"
+            assert "failures 0" in out, f"SDOT_AFFINE_THREADS={ affine }:\n{ out[ -2000: ] }"

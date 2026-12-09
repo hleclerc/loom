@@ -84,28 +84,27 @@ def custom_printer_impl( obj, nl ):
     return str( obj )
 
 
-def info( *arg, frame_depth = 2, **kwargs ):
-    from devtools import debug, sformat     # here: a debug helper, `pip install devtools` ( loom's `dev` extra )
-    f = debug._process( arg, kwargs, frame_depth = frame_depth )
+def _format( arg, kwargs, frame_depth ):
+    """`file:line:` then each argument, named by its expression ( `devtools`, loom's `dev` extra ), or by its position when
+    devtools is not installed: a debug print never fails for want of a debug helper."""
+    try:
+        from devtools import debug, sformat
+    except ImportError:
+        frame = sys._getframe( frame_depth )
+        named = [ ( f"arg{ i }", v ) for i, v in enumerate( arg ) ] + list( kwargs.items() )
+        return f"{ frame.f_code.co_filename }:{ frame.f_lineno }:" + "".join(
+            "\n  " + n + ": " + custom_printer_impl( v, "\n  " ) for n, v in named )
+    f = debug._process( arg, kwargs, frame_depth = frame_depth + 1 )
     s = sformat( f"{ f.filename }:{ f.lineno }:", sformat.blue )
     for argument in f.arguments:
-        if s:
-            s += "\n  "
-        else:
-            s += "  "
-        s += sformat( argument.name, sformat.green ) + ": " + custom_printer_impl( argument.value, "\n  " )
-    print( s )
+        s += "\n  " + sformat( argument.name, sformat.green ) + ": " + custom_printer_impl( argument.value, "\n  " )
+    return s
+
+
+def info( *arg, frame_depth = 2, **kwargs ):
+    print( _format( arg, kwargs, frame_depth ) )
 
 
 def infox( *arg, frame_depth = 2, **kwargs ):
-    from devtools import debug, sformat     # here: a debug helper, `pip install devtools` ( loom's `dev` extra )
-    f = debug._process( arg, kwargs, frame_depth = frame_depth )
-    s = sformat( f"{ f.filename }:{ f.lineno }:", sformat.blue )
-    for argument in f.arguments:
-        if s:
-            s += "\n  "
-        else:
-            s += "  "
-        s += sformat( argument.name, sformat.green ) + ": " + custom_printer_impl( argument.value, "\n  " )
-    print( s )
+    print( _format( arg, kwargs, frame_depth ) )
     sys.exit( 0 )

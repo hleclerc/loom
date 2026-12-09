@@ -69,6 +69,8 @@ namespace sdot {{ using Queue = SDOT_QUEUE; }}
 #include <loom/support/containers/ScalarValue.h>
 #include <cstdint>
 #include <iostream>
+#include <string>
+#include <exception>
 
 namespace ffi = {ffi_namespace};
 using namespace sdot;
@@ -85,7 +87,19 @@ using namespace sdot;
 // compiler is happier with a plain struct), rendered by the code object from the call's arguments.
 {preamble}
 
-static ffi::Error sdot_ffi_impl( {params} ) {{
+// AN EXCEPTION OF THE BODY ends the call with an error, never in the frames of the framework that called it ( an exception
+// that leaves an ffi handler unwinds through XLA's C frames: a SIGSEGV ). A failed allocation of the device outside the
+// framework's pool ( a launch that finds the card full, `cuda_check` ) is RESOURCE_EXHAUSTED, like a refusal of the pool
+static ffi::Error loom_body_exception( const char *what ) {{
+    const std::string w = what ? what : "an exception that is not a std::exception";
+    if ( w.find( "out of memory" ) != std::string::npos )
+        return ffi::Error( ffi::ErrorCode::kResourceExhausted, "loom: out of memory on the device ( " + w + " ): the device is full "
+                           "outside the framework's pool, another process may hold it. Free it, give the framework a smaller share "
+                           "( XLA_PYTHON_CLIENT_MEM_FRACTION for Jax ), or run on the CPU ( LOOM_DEVICE=cpu )" );
+    return ffi::Error( ffi::ErrorCode::kFailedPrecondition, "loom: the kernel's body raised: " + w );
+}}
+
+static ffi::Error sdot_ffi_impl( {params} ) try {{
     // the execution context of this call (the device is in the TYPE of everything below; how the
     // queue is obtained is the device's business, see `Device.cpp_queue_decl`).
     {queue_decl}
@@ -102,6 +116,10 @@ static ffi::Error sdot_ffi_impl( {params} ) {{
     }}
 {after_body}
     return ffi::Error::Success();
+}} catch ( const std::exception &e ) {{
+    return loom_body_exception( e.what() );
+}} catch ( ... ) {{
+    return loom_body_exception( nullptr );
 }}
 
 {entry}

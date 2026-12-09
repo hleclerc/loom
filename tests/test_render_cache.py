@@ -13,6 +13,10 @@ import os
 
 import numpy
 
+# the layer UNDER the call plans: a replayed call is not rendered at all ( `drivers/CallPlan.py`, `drivers/JaxCallPlan.py` ),
+# so they are off here, or the counts below would not move
+os.environ[ "LOOM_CALL_PLAN" ] = "0"
+
 import loom
 from loom.testing import host
 from loom import Axis, IntTensor, ShapeVar

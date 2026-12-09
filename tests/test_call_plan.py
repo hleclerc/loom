@@ -155,3 +155,36 @@ if test( "a_call_with_a_backward_is_replayed_where_no_backward_runs" ):
         assert res.value.tolist() == [ 1, 1 ]
     plans = _plans_of( name )
     assert len( plans ) == 1 and bool( plans[ 0 ] ) == ( _framework() != "torch" ), plans
+
+
+if test( "an_aggregate_call_of_a_known_form_is_replayed" ):
+    from loom import Aggregate, CtShapeVar
+
+    class Points( Aggregate ):
+        values : RealTensor[ "num", "dim" ]
+
+        num    : Axis[ "nb" ]
+        dim    : Axis[ "nb_dims" ]
+
+        nb     : ShapeVar
+        nb_dims: CtShapeVar
+
+    weigh = FfiCode.per_item( code = """
+        for ( SI i = 0; i < SI( inputs.pts.nb ); ++i )
+            outputs.res( num = i ) = inputs.pts.values( num = i, dim = 0 ) + 10 * inputs.pts.values( num = i, dim = 1 );
+    """ )
+    name = "test_call_plan_aggregate"
+
+    def run( values ):
+        pts = Points( nb_dims = 2 )
+        pts.values = _reals( values )
+        res = RealTensor[ pts.num ]()
+        loom.ffi_call( name, weigh, pts = pts, res = loom.out( res ), has_dynamic_capacity = False )
+        return res.value.tolist()
+
+    assert run( [ [ 1, 2 ], [ 3, 4 ] ] ) == [ 21, 43 ]
+    assert run( [ [ 5, 6 ], [ 7, 8 ] ] ) == [ 65, 87 ]
+    plans = _plans_of( name )
+    assert len( plans ) == 1 and plans[ 0 ], plans
+    assert run( [ [ 1, 0 ], [ 0, 1 ], [ 2, 2 ] ] ) == [ 1, 10, 22 ]      # another count: another form
+    assert len( _plans_of( name ) ) == 2

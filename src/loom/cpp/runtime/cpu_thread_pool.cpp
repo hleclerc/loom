@@ -63,6 +63,8 @@ CpuThreadPool::CpuThreadPool() {
         _nb_workers = 1;
     if ( const char *env = std::getenv( "SDOT_PIN_THREADS" ) )
         _pin = std::atoi( env ) != 0;
+    if ( const char *env = std::getenv( "SDOT_AFFINE_THREADS" ) )
+        _affine = std::atoi( env ) != 0;
 }
 
 CpuThreadPool::~CpuThreadPool() {
@@ -127,7 +129,7 @@ void CpuThreadPool::run_threads( int nb_threads, const std::function<void( int )
         sched_setaffinity( 0, sizeof( set ), &set );
     }
 #endif
-    _run_claimed();
+    if ( _affine ) _run_affine( 0 ); else _run_claimed();
 #ifdef __linux__
     if ( pinned )
         sched_setaffinity( 0, sizeof( previous ), &previous );
@@ -169,9 +171,50 @@ void CpuThreadPool::_run_claimed() {
     }
 }
 
+/// AFFINITY, THEN STEALING ( the default since 2026-11-26; `SDOT_AFFINE_THREADS=0`: `_run_claimed` ). Worker `w` first runs the virtual threads `w`, `w + W`, ...,
+/// as a fixed rank does: a solver that sweeps the same arrays launch after launch ( an iterative solve ) finds its slice in the caches of
+/// the same core, L3 included -- claimed by whichever thread is free first, the slices moved from core to core ( node14, CG + IC(0), 3D
+/// 1e6, 32 threads: 8.3 -> 2.2 ms per iteration ). Then it takes the virtual threads still free, so that a late or preempted worker is not
+/// waited for. A slot is claimed by moving its word from an older launch to this one.
+///
+/// THE JOB IS READ ONLY ONCE A SLOT IS WON. A worker that wakes late may find its launch over ( the others took its slots ): the caller
+/// has then reset `_current_job`, or published the next one -- dereferenced at once, it crashed ( segmentation fault in sdot's tests,
+/// 2026-11-26 ). The generation comes from the claim word ( acquire: it is released after the job is written ), and a slot won for it
+/// means that launch is not over, so `_current_job` is still its job.
+void CpuThreadPool::_run_affine( int w ) {
+    unsigned long long lim;
+    for ( ;; ) {                                            // the claim word and the limit of the same launch, as `_run_claimed`
+        const unsigned long long c = _claim.load( std::memory_order_acquire );
+        lim = _limit.load( std::memory_order_acquire );
+        if ( ( c >> 32 ) == ( lim >> 32 ) ) break;
+        cpu_relax();
+    }
+    const unsigned long long g = lim >> 32;
+    const int n = int( lim & 0xffffffffull );
+    if ( n > _nb_slots ) { _run_claimed(); return; }        // ( not prepared for so many: the plain claim )
+    const int W = std::min( n, _nb_workers );
+    auto take = [&]( int t ) {
+        unsigned long long v = _slots[ t ].load( std::memory_order_relaxed );
+        while ( v < g )
+            if ( _slots[ t ].compare_exchange_weak( v, g, std::memory_order_acq_rel, std::memory_order_relaxed ) ) {
+                ( *_current_job.load( std::memory_order_relaxed ) )( t );
+                if ( _nb_done.fetch_add( 1, std::memory_order_acq_rel ) + 1 == n ) {
+                    std::lock_guard<std::mutex> lock( _mutex );
+                    _cv_done.notify_one();
+                }
+                return;
+            }
+    };
+    for ( int t = w; t < n; t += W ) take( t );            // its own
+    for ( int k = 1; k < n; ++k ) take( ( w + k ) % n );   // the others', still free
+}
+
 void CpuThreadPool::_ensure_workers() {
     if ( ! _workers.empty() )
         return;
+    _nb_slots = std::max( 1024, 4 * _nb_workers );          // ( allocated once: a late worker may still scan the slots of the last launch )
+    _slots.reset( new std::atomic<unsigned long long>[ _nb_slots ] );
+    for ( int t = 0; t < _nb_slots; ++t ) _slots[ t ].store( 0, std::memory_order_relaxed );
     _workers.reserve( _nb_workers - 1 );
     for ( int w = 1; w < _nb_workers; ++w )
         _workers.emplace_back( [this,w] { _worker_loop( w ); } );
@@ -199,7 +242,7 @@ void CpuThreadPool::_worker_loop( int w ) {
         const int W = int( seen & 0xffff );
         if ( w >= W )
             continue;           // not called to this launch
-        _run_claimed();         // ( nothing left when it wakes late: the others did it )
+        if ( _affine ) _run_affine( w ); else _run_claimed();   // ( claimed: nothing left when it wakes late, the others did it )
     }
 }
 

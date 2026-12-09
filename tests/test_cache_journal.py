@@ -45,6 +45,14 @@ if test( "a kernel built is an entry, with its headers, its .py and what it need
     run( cache )
     again = lines( cache )[ len( got ): ]
     assert [ l[ "op" ] for l in again ] == [ "use" ], again
+    # what of it can go alone: its own objects, and it is served without them; those of the shared libraries are not among them
+    assert k[ "intermediate" ] and all( i.startswith( k[ "entry" ] + "/" ) and i.endswith( ".o" ) for i in k[ "intermediate" ] ), k[ "intermediate" ]
+    assert all( l[ "intermediate" ] == [] for l in got if l[ "op" ] == "create" and l[ "shared" ] ), got
+    for i in k[ "intermediate" ]:
+        ( cache / i ).unlink()
+    run( cache )
+    assert [ l[ "op" ] for l in lines( cache )[ len( got ): ] ] == [ "use", "use" ], "compiled again for want of its objects"
+    assert not any( ( cache / i ).exists() for i in k[ "intermediate" ] )
 
 
 if test( "without errand, loom compacts its journals itself past a limit; under errand it leaves them" ):

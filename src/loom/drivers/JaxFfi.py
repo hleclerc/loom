@@ -33,7 +33,7 @@ import jax
 import jax.numpy as jnp
 import numpy
 
-from ..compilation import build_dir, include_roots, journal, make_library
+from ..compilation import build_dir, compile_roots, journal, make_library
 from ..compilation.build import KernelDir
 from ..devices import hardware
 from ..compilation.generated_headers import headers_key, write_overlay
@@ -132,7 +132,7 @@ def compile_and_register( source: str, device, prefix: str = "", sources = (),
     # The C++ ROOTS belong to it too: the closure of headers is not in the text (ninja knows it), and
     # two checkouts sharing the cache directory must not share a kernel that includes different ones.
     # The XLA FFI API version too: two environments ( two jaxlib ) sharing it must not share a handler one of them refuses.
-    name = prefix + encode_base_62( f"{ source }|{ sources }|{ device.compiler.build_signature }|{ include_roots() }"
+    name = prefix + encode_base_62( f"{ source }|{ sources }|{ device.compiler.build_signature }|{ compile_roots() }"
                                     + f"|ffi{ ffi_api_version() }" + headers_key( headers ) )
     from ..compilation import catalogue
     if name in _loaded:
@@ -231,8 +231,7 @@ def _make_op( code, ca, device, prefix ):
     # looked up as the architecture of the call that made it ( `kernel_parameters_for` ), not the machine's
     level = hardware.kernel_mask()
 
-    @jax.custom_batching.custom_vmap
-    def op( *arrays ):
+    def launch( *arrays ):
         with hardware.masked( level ):
             source, _, outputs, attrs, sources, headers = _render_call( code, ca, device, raw = True )
             with cache_journal.declaring( getattr( code, "python_files", () ) ):
@@ -243,6 +242,11 @@ def _make_op( code, ca, device, prefix ):
             *arrays, **{ name: numpy.int64( value ) for name, _, value in attrs }
         )
         return list( results ) if isinstance( results, ( list, tuple ) ) else [ results ]
+
+    op = jax.custom_batching.custom_vmap( launch )
+    # called on concrete arrays ( no trace around it ), no `vmap` can reach the call: the kernel is launched as it is, without
+    # the trace that `custom_vmap` makes of its function at every call ( a few milliseconds of Python per call )
+    op.launch = launch
 
     @op.def_vmap
     def _( axis_size, in_batched, *arrays ):
@@ -277,7 +281,11 @@ def _run( code, ca, device, prefix ):
     # built on the host would otherwise be read through a device pointer.
     arrays = [ jax.device_put( _for_xla( b.jax_input_array() ), device.driver_version ) for b in inputs ]
 
-    results = _make_op( code, ca, device, prefix )( *arrays )
+    op = _make_op( code, ca, device, prefix )
+    if any( isinstance( a, jax.core.Tracer ) for a in arrays ):
+        results = op( *arrays )
+    else:
+        results = op.launch( *arrays )
     return outputs, list( results ) if isinstance( results, ( list, tuple ) ) else [ results ]
 
 

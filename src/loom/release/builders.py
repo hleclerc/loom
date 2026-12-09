@@ -4,16 +4,17 @@ Never versioned -- it names the user's machines -- and the user's: loom writes i
 it starts on can do already filled in and blanks for the rest, then only reads it.
 
     from loom.release.builders import Builders, Here, Skip
-    from errand import Ssh, Apptainer, Windows
+    from errand import Ssh, Store, Apptainer, Windows
 
     builders = Builders(
         macos_arm64    = Here(),
-        linux_x86_64   = [ Ssh( host = "build-box", root = "/scratch/me" ), Apptainer( scratch = "/data/tmp" ) ],
+        linux_x86_64   = [ Ssh( host = "build-box" ), Store( "/scratch/me/errand" ), Apptainer( scratch = "/data/tmp" ) ],
         windows_x86_64 = Skip( "no KVM machine" ),
     )
 
 Each field is a PLACE: `Here()`, a list of errand layers ( an `Ssh` first to go elsewhere, then any layer of loom's
-toolchain to tune: loom completes it rather than adding its own ), `Skip()`, or `None` -- what loom finds on its own.
+toolchain to tune: loom completes it rather than adding its own; a `Store` right after the `Ssh` says where errand keeps
+what it puts there ), `Skip()`, or `None` -- what loom finds on its own.
 `envs.py` turns them into the `loom-<platform>` environments.
 """
 from __future__ import annotations
@@ -85,7 +86,7 @@ _HEAD = '''\
 # or completes the toolchain layers you give: `Apptainer( scratch = ... )`, `Windows( cpus = ... )` ), `Skip( "why" )`
 # not to build it from here, or None for what loom finds on its own. A blank host is said when it is needed.
 from loom.release.builders import Builders, Here, Skip
-from errand import Ssh, Apptainer, Docker, Micromamba, Windows, WindowsBox, Vars
+from errand import Ssh, Store, Apptainer, Docker, Micromamba, Windows, WindowsBox, Vars
 
 builders = Builders(
 '''
@@ -107,7 +108,7 @@ def template( here: str | None, can_here: dict ) -> str:
         lines.append( '    linux_x86_64   = [ Ssh( host = "" ) ],                     # a Linux x86-64 machine with Apptainer ( or give Docker() ); or Skip()' )
         if here == "macos-arm64":
             lines.append( "    # linux_x86_64 = [ Docker() ],                              # here, x86-64 emulated: several times slower" )
-    lines.append( '    #   with Ssh( host = "box", root = "/scratch/me" ), Apptainer( scratch = "/scratch/tmp", flags = [ "--bind", "/data" ] ),' )
+    lines.append( '    #   with Ssh( host = "box" ), Store( "/scratch/me/errand" ), Apptainer( scratch = "/scratch/tmp", flags = [ "--bind", "/data" ] ),' )
     lines.append( '    #   Vars( { "LOOM_CACHE_DIR": "/scratch/me/loom-cache" } )' )
     # windows-x86_64
     if can_here.get( "windows-x86_64" ):
@@ -141,5 +142,5 @@ def hint( platform: str ) -> str:
 
 
 def inside_an_environment() -> bool:
-    """Read by errand started again inside an environment ( over ssh, in a container ): nothing is written there."""
-    return bool( os.environ.get( "ERRAND_IN_ENV" ) )
+    """In a run of errand's ( over ssh, in a container, here ): nothing is written there."""
+    return bool( os.environ.get( "ERRAND_PROTOCOL" ) )

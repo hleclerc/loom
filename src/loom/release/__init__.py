@@ -134,8 +134,17 @@ class Project:
 
     @property
     def kernels_dir( self ) -> Path:
+        """Where its kernels are collected: in loom's cache, never in the sources."""
+        from ..compilation.catalogue import collected_dir
+        return collected_dir( self.package )
+
+    def refuse_kernels_in_sources( self ):
+        """A catalogue in the sources ( a loom of before collected it there ) would go into the wheel behind our back."""
         from ..compilation.catalogue import DIRECTORY
-        return self.package_dir / DIRECTORY
+        stale = self.package_dir / DIRECTORY
+        if stale.exists():
+            raise SystemExit( f"loom.release: { stale } is of an older loom: kernels are collected in loom's cache, and a catalogue is in an "
+                              f"installation only. Remove it:\n    rm -r { stale }" )
 
     def kernel_files( self ):
         return [ f for f in self.kernels_dir.rglob( "*" ) if f.is_file() and f.suffix in ( ".so", ".dylib", ".dll" ) ] \
@@ -188,11 +197,12 @@ def cmd_bump_version( p: Project, to = None ):
 # ── make_kernels ───────────────────────────────────────────────────────────────────
 
 def cmd_make_kernels( p: Project ):
-    """`python -m <catalogue>` once per framework, from scratch: a tag of an earlier build ( a level no longer built ) would go
+    """`python -m <catalogue>` once per framework, into loom's cache, from scratch: a tag of an earlier build ( a level no longer built ) would go
     into the wheel otherwise."""
     if not p.catalogue:
         print( f"{ p.name }: no `catalogue` in [tool.loom.release], no kernels to build" )
         return
+    p.refuse_kernels_in_sources()
     shutil.rmtree( p.kernels_dir, ignore_errors = True )
     from importlib.util import find_spec
     for fw in p.frameworks or [ None ]:
@@ -220,10 +230,28 @@ def default_platform_tag() -> str:
     return tag.replace( "linux_", "manylinux_2_28_", 1 ) if tag.startswith( "linux_" ) else tag
 
 
-def _foreign_kernels( p: Project, platform_tag: str ):
-    """The kernels of the other operating systems: the tree may hold several ( collected from several machines )."""
+def _with_kernels( p: Project, wheel: Path, scratch: Path, platform_tag: str ) -> Path:
+    """`wheel`, with the kernels collected for its platform in `<package>/kernel-catalogue/`: unpacked, completed, packed again
+    ( which writes its RECORD ). Those of another operating system are left out: the directory may be fed from several machines."""
+    from ..compilation.catalogue import DIRECTORY
     keep = ".dylib" if platform_tag.startswith( "macosx" ) else ".dll" if platform_tag.startswith( "win" ) else ".so"
-    return [ f for f in p.kernel_files() if f.suffix != keep ]
+    run( sys.executable, "-m", "pip", "install", "--quiet", "wheel" )
+    run( sys.executable, "-m", "wheel", "unpack", "--dest", scratch, wheel )
+    tree = next( d for d in scratch.iterdir() if d.is_dir() )
+    if not ( tree / p.package ).is_dir():
+        raise SystemExit( f"loom.release: { wheel.name } holds no `{ p.package }`: where would its kernels go?" )
+    for f in sorted( p.kernels_dir.rglob( "*" ) ):
+        rel = f.relative_to( p.kernels_dir )
+        if not f.is_file() or f.name == "CACHEDIR.TAG" or f.name.startswith( "." ) or \
+                ( f.suffix in ( ".so", ".dylib", ".dll" ) and f.suffix != keep ):
+            continue
+        to = tree / p.package / DIRECTORY / rel
+        to.parent.mkdir( parents = True, exist_ok = True )
+        shutil.copy2( f, to )
+    wheel.unlink()
+    run( sys.executable, "-m", "wheel", "pack", "--dest-dir", wheel.parent, tree )
+    shutil.rmtree( scratch )
+    return next( wheel.parent.glob( f"{ p.wheel_name }-*.whl" ) )
 
 
 def build_wheel( p: Project, platform_tag = None, validate = True ) -> Path:
@@ -241,22 +269,14 @@ def build_wheel( p: Project, platform_tag = None, validate = True ) -> Path:
     out.mkdir( parents = True )
 
     platform_tag = platform_tag or default_platform_tag()
-    with_kernels = bool( p.kernel_files() )
-    aside, moved = dist / ".aside", []
-    for f in _foreign_kernels( p, platform_tag ) if with_kernels else []:
-        target = aside / f.relative_to( p.root )
-        target.parent.mkdir( parents = True, exist_ok = True )
-        f.rename( target )
-        moved.append( ( target, f ) )
-    try:
-        run( sys.executable, "-m", "pip", "wheel", "--quiet", "--no-deps", "-w", out, p.root )
-    finally:
-        for target, f in moved:
-            target.rename( f )
-        shutil.rmtree( aside, ignore_errors = True )
+    p.refuse_kernels_in_sources()
+    with_kernels = bool( p.catalogue and p.kernel_files() )
+    run( sys.executable, "-m", "pip", "wheel", "--quiet", "--no-deps", "-w", out, p.root )
     wheel = next( out.glob( f"{ p.wheel_name }-*.whl" ) )
     if with_kernels:
-        run( sys.executable, "-m", "pip", "install", "--quiet", "wheel" )
+        scratch = out / "kernels"
+        scratch.mkdir()
+        wheel = _with_kernels( p, wheel, scratch, platform_tag )
         run( sys.executable, "-m", "wheel", "tags", "--remove", "--python-tag", "py3", "--abi-tag", "none",
              "--platform-tag", platform_tag, wheel )
         wheel = next( out.glob( f"{ p.wheel_name }-*.whl" ) )
@@ -279,24 +299,29 @@ def cmd_make_wheels( p: Project, kernels = True, platform_tag = None, validate =
 
 # ── dispatch_wheels ───────────────────────────────────────────────────────────
 
-def _errand():
-    """errand's configuration and command line, with loom's build environments declared ( `envs.provide` ): also when errand
-    is not installed in this interpreter's site-packages, where its entry point would have said them."""
-    try:
-        from errand import config as errand_config
-        from errand.cli.main import main as errand_main
-    except ImportError:
-        raise SystemExit( "loom.release: this runs through errand, which is not importable here ( pip install errand-run )" )
-    from . import envs
-    if envs.provide not in errand_config.providers:
-        errand_config.providers.append( envs.provide )
-    return errand_config, errand_main
+def _errand_program() -> str:
+    """errand's program: beside this Python, else on the path. Only what dispatches needs it: everything else of loom, its wheels
+    included, is built without."""
+    found = shutil.which( "errand", path = os.path.dirname( sys.executable ) ) or shutil.which( "errand" )
+    if found is None:
+        raise SystemExit( "loom.release: this runs through errand, whose program is not here ( pip install errand-run ). "
+                          "`make_wheels` builds this machine's wheel without it" )
+    return found
+
+
+def _errand( p: Project, *words ) -> int:
+    """`errand <words>` in the project, loom's build environments declared by this very loom, installed or on the path -> its exit code"""
+    src = str( Path( __file__ ).resolve().parents[ 2 ] )
+    path = [ src, *( d for d in os.environ.get( "PYTHONPATH", "" ).split( os.pathsep ) if d and d != src ) ]
+    said = [ n for n in os.environ.get( "ERRAND_PROVIDERS", "" ).split( "," ) if n and n != "loom.release.envs:provide" ]
+    env = { **os.environ, "ERRAND_DECLARE_PYTHON": sys.executable, "PYTHONPATH": os.pathsep.join( path ),
+            "ERRAND_PROVIDERS": ",".join( [ "loom.release.envs:provide", *said ] ) }
+    return run( _errand_program(), "--root", p.root, *words, env = env, cwd = p.root, check = False ).returncode
 
 
 def cmd_errand( argv ):
     """errand itself, loom's build environments declared: `python -m loom.release errand setup --env loom-linux-x86_64`."""
-    _, errand_main = _errand()
-    code = errand_main( list( argv ) )
+    code = _errand( Project.here(), *argv )
     if code:
         raise SystemExit( code )
 
@@ -306,7 +331,6 @@ def cmd_dispatch_wheels( p: Project, on: str, kernels = True ):
     errand, `dist/` brought back. The environments are loom's ( `envs.py` ), as the project's `errand-envs.py` may have
     changed them, at the places `loom-builders.py` says ( written with blanks when there is none ); a platform this machine
     has no way to build stops everything before anything runs. `all` leaves out what `loom-builders.py` skips."""
-    errand_config, errand_main = _errand()
     from . import envs
     names = p.platforms if on == "all" else [ n for n in on.split( "," ) if n ]
     unknown = [ n for n in names if n not in p.platforms ]
@@ -324,8 +348,8 @@ def cmd_dispatch_wheels( p: Project, on: str, kernels = True ):
             raise SystemExit( "loom.release: every platform is skipped in loom-builders.py" )
     # a platform with no way to be built from here is an `errand.Missing`: errand refuses it, saying what to write where
     # several environments are a grid for errand, asked for as such ( `--grid=,` )
-    code = errand_main( [ "run", *( [ "--grid=," ] if len( names ) > 1 else [] ), "--env", ",".join( envs.env_name( n ) for n in names ), "--pull", "dist",
-                          "python", "-m", "loom.release", "make_wheels", *( [] if kernels else [ "--no-kernels" ] ) ] )
+    code = _errand( p, "run", *( [ "--grid=," ] if len( names ) > 1 else [] ), "--env", ",".join( envs.env_name( n ) for n in names ),
+                    "--pull", "dist", "python", "-m", "loom.release", "make_wheels", *( [] if kernels else [ "--no-kernels" ] ) )
     print( "\n".join( map( str, sorted( ( p.root / "dist" ).glob( f"{ p.wheel_name }-{ normalized( p.version ) }-*.whl" ) ) ) ) )
     if code:
         raise SystemExit( code )
@@ -357,6 +381,17 @@ def _loom_requirement( p: Project, scratch: Path ):
     return [ str( next( ( scratch / "loom" ).glob( "loom_ffi-*.whl" ) ) ) ]
 
 
+def _errand_requirement( scratch: Path ):
+    """What the clean venv installs as errand-lib, when the one in use is a checkout: a wheel of it ( built aside, not kept ). Otherwise
+    the index's, as the wheels require it."""
+    import errand
+    lib = Path( errand.__file__ ).resolve().parents[ 1 ]
+    if not ( lib / "pyproject.toml" ).is_file():
+        return []
+    run( sys.executable, "-m", "pip", "wheel", "--quiet", "--no-deps", "-w", scratch / "errand", lib )
+    return [ str( next( ( scratch / "errand" ).glob( "errand_lib-*.whl" ) ) ) ]
+
+
 def cmd_check_wheels( p: Project, wheels = None, keep = False ):
     """The wheel in a CLEAN venv: no `PYTHONPATH` to a checkout, a fresh cache. Its modules and C++ roots must come from the
     venv; `smoke` runs ( and may compile, with the wheel's headers ); every `checks` script runs with `LOOM_KERNELS=catalogue`,
@@ -371,7 +406,8 @@ def cmd_check_wheels( p: Project, wheels = None, keep = False ):
     try:
         run( sys.executable, "-m", "venv", venv )
         py = _venv_python( venv )
-        run( py, "-m", "pip", "install", "--quiet", *map( str, wheels ), *_loom_requirement( p, scratch ), *p.check_with )
+        run( py, "-m", "pip", "install", "--quiet", *map( str, wheels ), *_loom_requirement( p, scratch ),
+             *_errand_requirement( scratch ), *p.check_with )
         env = { k: v for k, v in os.environ.items()
                 if k not in ( "PYTHONPATH", "LOOM_BUILD_DIR", "LOOM_CACHE_DIR", "LOOM_KERNELS", "SDOT_BUILD_DIR", "SDOT_CACHE_DIR" ) }
         env[ "LOOM_CACHE_DIR" ] = str( scratch / "cache" )
@@ -457,12 +493,12 @@ def main( argv = None ):
     v.add_argument( "--to", default = None, metavar = "X" )
     sub.add_parser( "make_kernels", help = "the precompiled kernels of this machine, every framework" )
     w = sub.add_parser( "make_wheels", help = "the wheel of this machine into dist/: kernels, wheel, check" )
-    w.add_argument( "--no-kernels", action = "store_true", help = "the kernels already in the tree" )
+    w.add_argument( "--no-kernels", action = "store_true", help = "the kernels already collected" )
     w.add_argument( "--no-check", action = "store_true" )
     w.add_argument( "--platform-tag", default = None, help = "default: this interpreter's ( manylinux_2_28 on Linux )" )
     d = sub.add_parser( "dispatch_wheels", help = "make_wheels for `all` platforms of [tool.loom.release], or the named ones ( P1,P2 ), through errand" )
     d.add_argument( "on", metavar = "all|PLATFORMS" )
-    d.add_argument( "--no-kernels", action = "store_true", help = "the kernels already in each copy of the tree" )
+    d.add_argument( "--no-kernels", action = "store_true", help = "the kernels already collected at each place" )
     e = sub.add_parser( "errand", help = "errand, with loom's build environments: `errand setup --env loom-linux-x86_64`" )
     e.add_argument( "args", nargs = argparse.REMAINDER )
     c = sub.add_parser( "check_wheels", help = "install in a clean venv and run the checks ( default: this version's wheel of dist/ )" )

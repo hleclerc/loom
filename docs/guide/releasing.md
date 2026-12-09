@@ -14,7 +14,7 @@ They run from the root of the package's checkout. Each one prints what it does.
 |---|---|
 | `show_version` | prints the version ( and, for a package built on loom, the loom it requires and the one in use ); changes nothing |
 | `bump_version [--to X]` | writes today's next version ( `year.month.day.number`, `number` counting the releases of the day ), or `X`, in `pyproject.toml` |
-| `make_kernels` | the catalogue of this machine: the `catalogue` module, once per framework installed here |
+| `make_kernels` | the catalogue of this machine, into loom's cache: the `catalogue` module, once per framework installed here |
 | `make_wheels` | `make_kernels`, then the wheel of this machine, then `check_wheels` |
 | `dispatch_wheels all \| P1,P2` | `make_wheels` in the build environment of each platform ( below ), through errand, the wheels brought back into `dist/` |
 | `check_wheels [WHEEL...]` | installs the wheel in a clean venv and runs the checks |
@@ -64,11 +64,11 @@ The places go in `loom-builders.py`, at the root of the package. It names the us
 ```python
 # loom-builders.py
 from loom.release.builders import Builders, Here, Skip
-from errand import Ssh, Apptainer, Docker, Micromamba, Windows, WindowsBox, Vars
+from errand import Ssh, Store, Apptainer, Docker, Micromamba, Windows, WindowsBox, Vars
 
 builders = Builders(
     macos_arm64    = Here(),
-    linux_x86_64   = [ Ssh( host = "build-box", root = "/scratch/me" ),
+    linux_x86_64   = [ Ssh( host = "build-box" ), Store( "/scratch/me/errand" ),
                        Apptainer( scratch = "/scratch/tmp", flags = [ "--bind", "/data" ] ),
                        Vars( { "LOOM_CACHE_DIR": "/scratch/me/loom-cache" } ) ],
     windows_x86_64 = [ Ssh( host = "vm-host" ), Windows( cpus = 16, ram = "32G" ) ],
@@ -78,7 +78,7 @@ builders = Builders(
 `Builders` has one field per platform; each holds
 
 - `Here()`: this machine;
-- a list of errand layers: an `Ssh` first to build elsewhere, then, if needed, a layer of loom's toolchain to tune. loom **completes** the toolchain layers it finds -- the image and the recipe of an `Apptainer` or a `Docker`, the name and the packages of a `Micromamba`, the Python and the provisioning of a `Windows` or a `WindowsBox` -- and keeps everything else they say; it adds the ones that are not there. Other layers ( a `Vars` ) come after loom's, and have the last word. The `root` of an `Ssh` is the directory the package's copy goes **in** ( `<root>/<package>`; `loom-release/<package>` when not said; a `root` already ending with the package's name is taken as is ), so one `Ssh` serves every package;
+- a list of errand layers: an `Ssh` first to build elsewhere, then, if needed, a layer of loom's toolchain to tune. loom **completes** the toolchain layers it finds -- the image and the recipe of an `Apptainer` or a `Docker`, the name and the packages of a `Micromamba`, the Python and the provisioning of a `Windows` or a `WindowsBox` -- and keeps everything else they say; it adds the ones that are not there. Other layers ( a `Vars` ) come after loom's, and have the last word. Where the package's copy goes over there is errand's: each run runs in a place of its own in errand's store on that machine. A `Store( path )` right after the `Ssh` puts that store on a disk with room ( errand's ADR 0050 ), so one `Ssh` serves every package;
 - `Skip( "why" )`: not built from here; `dispatch_wheels all` leaves it out and says so;
 - `None`: what loom finds on its own -- this Mac for macOS; Apptainer, Docker or Podman on this Linux machine; KVM and QEMU on this Linux machine, or Windows itself.
 

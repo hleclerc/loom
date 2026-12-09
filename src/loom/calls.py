@@ -273,6 +273,7 @@ def ffi_call( name, *kernels, **kwargs ):
                               output = loom.out( RealTensor[ n ]() ) )
     """
     from .drivers import framework_defaults
+    _before_call( kwargs.values() )
     # ( in a block of `using`, the framework was chosen above -- the boundary, a solve -- for everything it does: the call keeps it,
     #   and what it is given of another framework is converted. Choosing again here, call by call, the same solve could run its
     #   kernels on two drivers, Jax tracers beside the Torch buffers of a target built before )
@@ -283,6 +284,19 @@ def ffi_call( name, *kernels, **kwargs ):
     # nobody said anything about
     with framework_defaults.using( framework ):
         return framework_defaults.call( name, *kernels, **kwargs )
+
+
+def _before_call( values ):
+    """An argument whose class defines `ffi_before_call( self )` gets it called before the call reads it: the place to bring
+    up to date what the object computes lazily ( a derived member left stale by a setter, redone only when a kernel is about
+    to read it ). Top-level arguments only, `out` / `mutable` / `scratch` markers included ( their value ). The hook may
+    rebind members; it must not call the same object's hook again."""
+    for value in values:
+        if isinstance( value, Arg ):
+            value = value.value
+        hook = getattr( type( value ), "ffi_before_call", None )
+        if hook is not None:
+            hook( value )
 
 
 # ---- which framework a call runs on -------------------------------------------------------------

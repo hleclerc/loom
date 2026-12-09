@@ -73,11 +73,12 @@ def extras( project, platform: str ) -> dict:
 
 
 def packages( project, platform: str ) -> list:
-    """The pip requirements of the project's environments on `platform`: its dependencies ( loom aside ), its frameworks,
+    """The pip requirements of the project's environments on `platform`: its dependencies ( loom and errand-lib aside ), its frameworks,
     and loom when it is not a checkout."""
     from . import loom_checkout, loom_version
     import re
-    deps = [ d for d in project.dependencies if not re.match( r"loom-ffi\b", d ) ]
+    # ( errand gives its Python to what it runs: nothing to install )
+    deps = [ d for d in project.dependencies if not re.match( r"(loom-ffi|errand-lib)\b", d ) ]
     linux = platform == "linux-x86_64"
     fw = { "jax": f"jax[cuda13]=={ JAX }" if linux else f"jax=={ JAX }", "numpy": "numpy", "torch": "torch",
            "cupy": "cupy-cuda13x" if linux else None }
@@ -92,18 +93,11 @@ def _rel( root: Path, path: Path ) -> str:
 
 
 def _siblings( project ):
-    """What the work needs beside the project, as paths relative to it: the loom checkout ( when it is one ), and errand's
-    ( `errand run` starts errand again inside an environment ). Relative paths only: an installed one is not pushed."""
+    """What the work needs beside the project, as paths relative to it: the loom checkout, when it is one ( errand takes what
+    it needs of itself along ). Relative paths only: an installed one is not pushed."""
     from . import loom_checkout
-    import errand
-    out = []
     checkout = loom_checkout()
-    if checkout is not None and not project.is_loom:
-        out.append( ( "loom", checkout.root, "src" ) )
-    errand_root = Path( errand.__file__ ).resolve().parents[ 1 ]
-    if ( errand_root / "pyproject.toml" ).is_file():
-        out.append( ( "errand", errand_root, "" ) )
-    return out
+    return [ ( "loom", checkout.root, "src" ) ] if checkout is not None and not project.is_loom else []
 
 
 def _write( path: Path, text: str ):
@@ -132,13 +126,20 @@ def _there( project ):
 # ── the toolchains ────────────────────────────────────────────────────────────
 
 def _ssh( project, ssh ):
-    """The user's `Ssh`, completed: `root` is the parent of the project's copy ( `loom-release` when not said ) -- or the
-    copy itself when it already ends with the project's name --, `also` the siblings the work needs."""
+    """The user's `Ssh`, completed: `also`, the siblings the work needs. Where the copy goes over there is errand's ( each run
+    runs in a place of its own in errand's store on that machine, ADR 0046 ); a `Store` layer after the `Ssh` says where that
+    store is ( ADR 0050, `_head` )."""
     from dataclasses import replace
     also, _ = _there( project )
-    parent = ( ssh.root or "loom-release" ).rstrip( "/" )
-    root = parent if parent.rsplit( "/", 1 )[ -1 ] == project.root.name else f"{ parent }/{ project.root.name }"
-    return replace( ssh, root = root, also = list( dict.fromkeys( [ *ssh.also, *also ] ) ) )
+    return replace( ssh, also = list( dict.fromkeys( [ *ssh.also, *also ] ) ) )
+
+
+def _head( project, ssh, given: list ) -> list:
+    """The first layers of an environment over `ssh`: the `Ssh` completed, then the user's `Store` when they gave one -- it
+    must follow the `Ssh` -- taken out of `given`."""
+    import errand
+    store = _take( given, errand.Store )
+    return [ _ssh( project, ssh ), *( [ store ] if store is not None else [] ) ]
 
 
 def _take( given: list, *kinds ):
@@ -168,7 +169,7 @@ def macos_arm64( project, ssh = None, given = () ):
         path = _here_python_path( project )
         return errand.Env( [ mamba, errand.Vars( { **flags, **( { "PYTHONPATH": path } if path else {} ) } ), *given ] )
     _, path = _there( project )
-    return errand.Env( [ _ssh( project, ssh ), mamba,
+    return errand.Env( [ *_head( project, ssh, given ), mamba,
                          errand.Vars( { **flags, **( { "PYTHONPATH": ":".join( path ) } if path else {} ) } ), *given ] )
 
 
@@ -233,7 +234,7 @@ def linux_x86_64( project, ssh = None, given = (), engine = None ):
         path = _here_python_path( project )
         return errand.Env( [ container, errand.Vars( { "PYTHONPATH": path } if path else {} ), *given ], cuda = True )
     _, path = _there( project )
-    return errand.Env( [ _ssh( project, ssh ), container, errand.Vars( { "PYTHONPATH": ":".join( path ) } if path else {} ),
+    return errand.Env( [ *_head( project, ssh, given ), container, errand.Vars( { "PYTHONPATH": ":".join( path ) } if path else {} ),
                          *given ], cuda = True )
 
 
@@ -268,7 +269,7 @@ def windows_x86_64( project, ssh = None, given = () ):
     mine = _take( given, errand.Windows ) or errand.Windows( cpus = 8, ram = "16G" )
     vm = replace( mine, python = mine.python or WINDOWS_PYTHON, also = list( dict.fromkeys( [ *mine.also, *also ] ) ),
                   provision = [ pip_line, tools.as_posix(), *( [ setup ] if setup else [] ), *mine.provision ] )
-    return errand.Env( [ *( [ _ssh( project, ssh ) ] if ssh is not None else [] ), vm, _windows_vars( path ), *given ] )
+    return errand.Env( [ *( _head( project, ssh, given ) if ssh is not None else [] ), vm, _windows_vars( path ), *given ] )
 
 
 BOX_VENV = r"C:\errand\venv"          # the venv errand makes on a `WindowsBox`, which its commands run with
@@ -294,7 +295,8 @@ def windows_box( project, ssh, given = () ):
     v = _windows_vars( path )
     v.values.update( { "LOOM_CACHE_DIR": r"C:\errand\loom-cache",
                        "SSL_CERT_FILE": BOX_VENV + r"\Lib\site-packages\certifi\cacert.pem" } )
-    return errand.Env( [ ssh, box, v, *given ] )
+    store = _take( given, errand.Store )
+    return errand.Env( [ ssh, *( [ store ] if store is not None else [] ), box, v, *given ] )
 
 
 def windows_native( project, given = () ):
@@ -397,7 +399,7 @@ def environment( project, platform: str, place ):
 
 def provide( root: Path ):
     """The errand provider: `loom-<platform>` for each platform the project at `root` asks for, at the place
-    `loom-builders.py` says -- written, with blanks, when there is none."""
+    `loom-builders.py` says -- written, with blanks, when there is none. -> the files it read."""
     from . import Project, builders as B
     import errand
     # installed, loom is asked by every errand project: only one that says `platforms` gets anything
@@ -406,7 +408,8 @@ def provide( root: Path ):
         return
     project = Project( root )
     if not project.platforms:
-        return
+        return [ toml ]
+    read = [ toml, B.path( project.root ) ]
     if not B.inside_an_environment():
         written = B.write_template( project.root, this_platform(), { p: can_here( p ) for p in PLATFORMS } )
         if written is not None:
@@ -416,9 +419,10 @@ def provide( root: Path ):
     except Exception as err:
         for platform in project.platforms:
             errand.envs[ env_name( platform ) ] = _missing( platform, f"a { B.FILE } that reads: { err }", "fix it, or delete it for a fresh one" )
-        return
+        return read
     for platform in project.platforms:
         errand.envs[ env_name( platform ) ] = environment( project, platform, said.of( platform ) if platform in PLATFORMS else None )
+    return read
 
 
 def skipped( root ) -> dict:

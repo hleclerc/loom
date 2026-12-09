@@ -28,11 +28,12 @@ and the loops on the hardware belong to it.
 ```python
 from loom import catalogue, hardware
 
-with catalogue.collect( "my_package/_catalogue" ):
+out = catalogue.collected_dir( "my_package" )    # in loom's cache
+with catalogue.collect( out ):
     for run in hardware.runs():                # each device present, as each architecture it can behave as
         with hardware.behave_as( run ):
             exercise_the_package()
-print( catalogue.report( "my_package/_catalogue" ) )
+print( catalogue.report( out ) )
 ```
 
 Inside `collect` the catalogue is not consulted: every kernel the program triggers is compiled, then copied under the tag
@@ -42,6 +43,9 @@ of the architecture the device behaves as. Inside `behave_as( run )` the device 
 decides things in Python that loom does not manage (`device.nb_threads`, `group_size`): they are decided again for each
 architecture, and a kernel whose source depends on them gets another key. `catalogue.report` lists those kernels.
 
+- **Never in the sources.** A catalogue is collected in loom's cache ( `python -m loom.compilation.cli catalogue PACKAGE` says where; under errand,
+  with the caches it keeps ), and `loom.release` puts it in the wheel: `<package>/kernel-catalogue/` is in an installation only. One that
+  is in a checkout all the same is not served -- its headers move -- and stops a release.
 - A kernel is published under every architecture the program is run as.
 - The architectures that no hardware present can run cannot be produced (`hardware.uncovered` says which). A GPU build is
   made on a machine that has the card; the directories of several machines are merged.

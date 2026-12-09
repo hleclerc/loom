@@ -2,6 +2,7 @@
 
 #include "../common_macros.h" // LOOM_EXPORT
 #include <atomic>
+#include <memory>
 #include <condition_variable>
 #include <functional>
 #include <thread>
@@ -22,14 +23,18 @@ namespace sdot {
 /// than `hardware_concurrency` in a Slurm allocation), `SDOT_PIN_THREADS=1` pins worker `w` to
 /// the `w`-th of these CPUs.
 ///
-/// Distribution: `run_threads( T, job )` calls `job( t )` for `t` in `[ 0, T )`, each virtual thread
-/// being CLAIMED, in increasing order, by whichever thread is free first -- the caller included. A
-/// virtual thread is a contiguous region of the work ( what won in the benchmark of
-/// `solvers_des_familles/src/util/parallel.h`, "blocks vs strided": a thread stays in ITS region of
-/// space ), so claiming them keeps that, and the launch no longer waits for the workers that are
-/// still asleep: a call too small for them is done by the caller alone before they wake ( measured
-/// on a 14-core Mac: 3-4 ms per launch, waiting for sleeping workers, for 20 cells of a few µs ),
-/// and a worker that wakes late finds nothing left.
+/// Distribution: `run_threads( T, job )` calls `job( t )` for `t` in `[ 0, T )`. A virtual thread is a
+/// contiguous region of the work ( what won in the benchmark of `solvers_des_familles/src/util/parallel.h`,
+/// "blocks vs strided": a thread stays in ITS region of space ). AFFINITY, THEN STEALING ( the default
+/// since 2026-11-26 ): worker `w` ( the caller is worker 0 ) first runs the virtual threads `w`, `w + W`,
+/// ..., always the same ones from one launch to the next, so that an iterative solver finds its slice in
+/// the caches of the same core, L3 included; then it takes those still free, so that a worker asleep, late
+/// or preempted is not waited for -- a call too small for the workers is done by the caller alone before
+/// they wake ( measured on a 14-core Mac: 3-4 ms per launch when the caller waited for sleeping workers,
+/// for 20 cells of a few µs ). `SDOT_AFFINE_THREADS=0` goes back to plain claiming: every virtual thread
+/// taken, in increasing order, by whichever thread is free first, so that a slice moves from core to core
+/// ( node14, 32 threads: the CG + IC(0) iteration of a 3D system of 1e6 unknowns 8.3 ms against 2.2;
+/// whole sdot solves 2-11 % slower at 32-64 threads, level at 8 ).
 ///
 /// The implementation is in `loom/cpp/runtime/cpu_thread_pool.cpp`: none of this has to
 /// be recompiled with each kernel.
@@ -50,6 +55,7 @@ public:
 
 private:
     void        _run_claimed();                  // runs the virtual threads it can claim in the current launch
+    void        _run_affine( int w );            // runs the virtual threads `w`, `w + W`, ... of the current launch, then the free ones
     void        _ensure_workers();
     void        _worker_loop( int w );
     int         _cpu( int w ) const { return _cpus.empty() ? w : _cpus[ w % _cpus.size() ]; }   // where worker `w` is pinned
@@ -67,6 +73,9 @@ private:
     unsigned long long                _generation         = 0;     // of the current launch ( written by the launcher only )
     alignas( 64 ) int                 _nb_workers         = 1;
     bool                              _pin                = false;
+    bool                              _affine             = true;    // `SDOT_AFFINE_THREADS=0`: plain claiming ( see `_run_affine` )
+    std::unique_ptr<std::atomic<unsigned long long>[]> _slots;    // `_run_affine`: the launch that claimed each virtual thread
+    int                               _nb_slots           = 0;
     std::atomic<bool>                 _stop               = false;
     std::vector<int>                  _cpus;                       // the allowed CPUs, in order ( empty: unknown )
 };

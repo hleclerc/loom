@@ -6,6 +6,7 @@ what is said when a platform has no way to be built. A real build is `python -m 
 from pathlib import Path
 import datetime
 import os
+import sys
 import tempfile
 
 from errand import test
@@ -36,19 +37,86 @@ def _load( root: Path, builders = None ):
     C.load( root )
 
 
-HEAD = "from loom.release.builders import Builders, Here, Skip\nfrom errand import Ssh, Apptainer, Docker, Micromamba, Windows, WindowsBox, Vars\n"
+HEAD = "from loom.release.builders import Builders, Here, Skip\nfrom errand import Ssh, Store, Apptainer, Docker, Micromamba, Windows, WindowsBox, Vars\n"
 
 
 def _restore( kept ):
     C.providers[ : ] = [ p for p in C.providers if p is not E.provide ]
     C.reset()
-    LOC._cache.clear()
-    LOC._cache.update( kept[ 0 ] )
-    LOC._files[ : ], LOC._missing_root = kept[ 1 ], kept[ 2 ]
+    LOC.reset( kept[ 1 ], kept[ 2 ] )
+    LOC._values.update( kept[ 0 ] )
 
 
 def _kept():
-    return ( dict( LOC._cache ), list( LOC._files ), LOC._missing_root )
+    return ( dict( LOC._values ), list( LOC._files ), LOC._root )
+
+
+if test( "a catalogue is collected in the cache, never in the sources, and served from an installation only" ):
+    from loom.compilation import cache_root, catalogue as K
+    tmp = Path( tempfile.mkdtemp( prefix = "loom-release-" ) ).resolve()
+    p = _project( tmp, ( "macos-arm64", ) )
+    assert p.kernels_dir == K.collected_dir( "mypkg" ) and p.kernels_dir.is_relative_to( cache_root() )
+    assert not p.kernels_dir.is_relative_to( tmp )
+    p.refuse_kernels_in_sources()
+    kept = list( K._roots )
+    try:
+        for layout in ( tmp / "src" / "mypkg", tmp / "flat" ):                  # src/pkg, and pkg right under the project
+            sources = layout / K.DIRECTORY
+            ( sources / "cpu-x86-64" ).mkdir( parents = True )
+            K.register_catalogue( sources )
+            assert sources not in K._roots and K.in_sources( sources ), sources
+        installed = tmp / "venv" / "lib" / "python3.13" / "site-packages" / "mypkg" / K.DIRECTORY
+        ( installed / "cpu-x86-64" ).mkdir( parents = True )
+        K.register_catalogue( installed )
+        assert installed in K._roots
+        named = tmp / "elsewhere" / "cat"                                       # one that is named explicitly
+        ( named / "cpu-x86-64" ).mkdir( parents = True )
+        K.register_catalogue( named )
+        assert named in K._roots
+    finally:
+        K._roots[ : ] = kept
+    try:
+        p.refuse_kernels_in_sources()
+        raise AssertionError( "a catalogue in the sources was let through" )
+    except SystemExit as e:
+        assert "kernel-catalogue" in str( e ) and "rm -r" in str( e )
+
+
+if test( "the kernels collected go into the wheel, those of its platform, and the sources are not touched" ):
+    from errand import skip
+    from importlib.util import find_spec
+    import zipfile
+    if find_spec( "wheel" ) is None:
+        skip( "no `wheel` in this environment", hint = "pip install wheel" )
+    tmp = Path( tempfile.mkdtemp( prefix = "loom-release-" ) ).resolve()
+    p = _project( tmp / "p", ( "macos-arm64", ) )
+    os.environ[ "LOOM_CACHE_DIR" ] = str( tmp / "cache" )
+    try:
+        for name in ( "cpu-armv8-a/k.dylib", "cpu-armv8-a/k.so", "cpu-armv8-a/index.json", "levels.json", "CACHEDIR.TAG", "cpu-armv8-a/.k.12.tmp" ):
+            f = p.kernels_dir / name
+            f.parent.mkdir( parents = True, exist_ok = True )
+            f.write_text( name )
+        before = sorted( f for f in p.root.rglob( "*" ) )
+        out = tmp / "out"
+        ( out / "kernels" ).mkdir( parents = True )
+        tree = tmp / "tree"
+        ( tree / "mypkg" ).mkdir( parents = True )
+        ( tree / "mypkg" / "__init__.py" ).write_text( "" )
+        info = tree / "mypkg-2026.11.8.1.dist-info"
+        info.mkdir()
+        ( info / "METADATA" ).write_text( "Metadata-Version: 2.1\nName: mypkg\nVersion: 2026.11.8.1\n" )
+        ( info / "WHEEL" ).write_text( "Wheel-Version: 1.0\nGenerator: x\nRoot-Is-Purelib: true\nTag: py3-none-any\n" )
+        R.run( sys.executable, "-m", "wheel", "pack", "--dest-dir", out, tree )
+        made = next( out.glob( "*.whl" ) )
+        wheel = R._with_kernels( p, made, out / "kernels", "macosx_11_0_arm64" )
+        with zipfile.ZipFile( wheel ) as z:
+            held = { n for n in z.namelist() if "kernel-catalogue" in n }
+            record = z.read( "mypkg-2026.11.8.1.dist-info/RECORD" ).decode()
+        assert held == { "mypkg/kernel-catalogue/cpu-armv8-a/k.dylib", "mypkg/kernel-catalogue/cpu-armv8-a/index.json", "mypkg/kernel-catalogue/levels.json" }, held
+        assert "mypkg/kernel-catalogue/cpu-armv8-a/k.dylib,sha256=" in record
+        assert sorted( f for f in p.root.rglob( "*" ) ) == before, "the sources were touched"
+    finally:
+        del os.environ[ "LOOM_CACHE_DIR" ]
 
 
 if test( "versions are today's next one, written as pip writes them" ):
@@ -75,7 +143,7 @@ class Loaded:
     def __enter__( self ):
         self.kept = _kept()
         # these tests run in an errand environment, where loom writes nothing: they are the machine errand starts on
-        self.in_env = os.environ.pop( "ERRAND_IN_ENV", None ) if not getattr( self, "inside", False ) else None
+        self.in_env = os.environ.pop( "ERRAND_PROTOCOL", None ) if not getattr( self, "inside", False ) else None
         self.tmp = tempfile.TemporaryDirectory()
         root = Path( self.tmp.name )
         _project( root, self.platforms )
@@ -90,7 +158,7 @@ class Loaded:
 
     def __exit__( self, *exc ):
         if self.in_env is not None:
-            os.environ[ "ERRAND_IN_ENV" ] = self.in_env
+            os.environ[ "ERRAND_PROTOCOL" ] = self.in_env
         _restore( self.kept )
         self.tmp.cleanup()
 
@@ -102,10 +170,11 @@ def _missing( env ):
 
 if test( "an Ssh gives the platform its environment, a blank host says what to fill in" ):
     with Loaded( [ "linux-x86_64", "windows-x86_64" ],
-                 'builders = Builders( linux_x86_64 = [ Ssh( host = "build-box", root = "scratch" ) ],\n'
+                 'builders = Builders( linux_x86_64 = [ Ssh( host = "build-box" ), Store( "/scratch" ) ],\n'
                  '                     windows_x86_64 = [ Ssh( host = "" ), Windows() ] )\n' ) as ( root, envs ):
         env = envs[ "loom-linux-x86_64" ]
-        assert env.ssh.host == "build-box" and env.ssh.root == f"scratch/{ root.name }"   # the parent of the copies
+        from errand import layers as L
+        assert env.ssh.host == "build-box" and isinstance( env.stack[ 1 ], L.Store ) and env.stack[ 1 ].path == "/scratch"   # right after the Ssh
         assert _missing( env ) is None
         recipe = ( root / ".loom" / "release" / "linux-x86_64.def" ).read_text()
         for wanted in ( '"scipy"', '"jax[cuda13]==0.10.2"', '"torch"', '"cupy-cuda13x"' ):
@@ -113,7 +182,7 @@ if test( "an Ssh gives the platform its environment, a blank host says what to f
         assert "loom-ffi>=" not in recipe                       # loom comes from the checkout, not the index
         win = _missing( envs[ "loom-windows-x86_64" ] )
         assert win is not None and "blank" in win.hint and "loom-builders.py" in win.hint, win
-        assert C.default().name == "default"                     # provided: never the default
+        assert all( id( e ) in C.provided for n, e in envs.items() if n.startswith( "loom-" ) )     # provided: never the default
 
 
 if test( "the layers the user gives are completed, theirs kept, loom's added" ):
@@ -122,7 +191,7 @@ if test( "the layers the user gives are completed, theirs kept, loom's added" ):
                  'builders = Builders(\n'
                  '    linux_x86_64   = [ Ssh( host = "box" ), Apptainer( scratch = "/data/tmp", flags = [ "--bind", "/data" ] ),\n'
                  '                       Vars( { "LOOM_CACHE_DIR": "/data/cache" } ) ],\n'
-                 '    windows_x86_64 = [ Ssh( host = "vm-host", root = "/big" ), Windows( cpus = 16, ram = "32G" ) ],\n'
+                 '    windows_x86_64 = [ Ssh( host = "vm-host" ), Store( "/big" ), Windows( cpus = 16, ram = "32G" ) ],\n'
                  '    macos_arm64    = [ Ssh( host = "mac" ), Micromamba( root_prefix = "/opt/mamba" ) ] )\n' ) as ( root, envs ):
         box = envs[ "loom-linux-x86_64" ].stack
         assert isinstance( box[ 1 ], L.Apptainer ) and box[ 1 ].scratch == "/data/tmp" and box[ 1 ].fakeroot
@@ -130,30 +199,27 @@ if test( "the layers the user gives are completed, theirs kept, loom's added" ):
         assert box[ 1 ].flags == [ "--nv", "--bind", "/data" ]
         assert box[ -1 ].values == { "LOOM_CACHE_DIR": "/data/cache" }          # after loom's: has the last word
         win = envs[ "loom-windows-x86_64" ].stack
-        assert win[ 0 ].root == f"/big/{ root.name }"
-        assert ( win[ 1 ].cpus, win[ 1 ].ram, win[ 1 ].python ) == ( 16, "32G", E.WINDOWS_PYTHON )
-        assert win[ 1 ].provision[ 1 ].endswith( "windows-tools.ps1" ) and "scipy" in win[ 1 ].provision[ 0 ]
+        assert isinstance( win[ 1 ], L.Store ) and win[ 1 ].path == "/big"
+        assert ( win[ 2 ].cpus, win[ 2 ].ram, win[ 2 ].python ) == ( 16, "32G", E.WINDOWS_PYTHON )
+        assert win[ 2 ].provision[ 1 ].endswith( "windows-tools.ps1" ) and "scipy" in win[ 2 ].provision[ 0 ]
         mac = envs[ "loom-macos-arm64" ].stack
         assert mac[ 1 ].root_prefix == "/opt/mamba" and mac[ 1 ].name == "loom-mypkg-macos-arm64" and "clangxx" in mac[ 1 ].packages
-        # a root that already names the project is the copy itself, not its parent
-        project = R.Project( root )
-        assert E._ssh( project, L.Ssh( host = "mac", root = f"/x/{ project.root.name }/" ) ).root == f"/x/{ project.root.name }"
 
 
 if test( "a Windows machine reached by ssh is a WindowsBox, completed as the VM is" ):
     from errand import layers as L
     with Loaded( [ "windows-x86_64" ],
-                 'builders = Builders( windows_x86_64 = [ Ssh( host = "winbox", root = "D:/x" ),\n'
+                 'builders = Builders( windows_x86_64 = [ Ssh( host = "winbox", options = [ "-p", "2222" ] ),\n'
                  '                                         WindowsBox( provision = [ "Write-Output mine" ] ) ] )\n' ) as ( root, envs ):
         env = envs[ "loom-windows-x86_64" ]
         assert _missing( env ) is None
         ssh, box, v = env.stack[ : 3 ]
-        assert ssh.host == "winbox" and ssh.root == "D:/x"                    # the box's: kept as it is
-        assert box.is_box and box.via is ssh and box.python == E.WINDOWS_PYTHON
+        assert ssh.host == "winbox" and ssh.options == [ "-p", "2222" ]        # the box's: kept as it is
+        assert isinstance( box, L.WindowsBox ) and box.python == E.WINDOWS_PYTHON
         assert "C:\\errand\\venv\\Scripts\\python.exe" in box.provision[ 0 ] and "scipy" in box.provision[ 0 ]
         assert box.provision[ 1 ].endswith( "windows-tools.ps1" ) and box.provision[ -1 ] == "Write-Output mine"
         assert v.values[ "LOOM_CACHE_DIR" ].startswith( "C:\\errand" ) and "llvm-mingw" in v.values[ "PATH" ]
-        assert env.ssh is None and env.vm is box                              # errand drives it as a Windows guest
+        assert env.ssh is ssh and env.vm is box
 
 
 if test( "loom-builders.py is written when absent, with what this machine does and blanks for the rest" ):
@@ -177,17 +243,17 @@ if test( "loom-builders.py is written when absent, with what this machine does a
         assert B.write_template( root, "macos-arm64", {} ) == root / "loom-builders.py"
         assert ( root / ".gitignore" ).read_text().splitlines()[ -1 ] == "/loom-builders.py"
         assert B.write_template( root, "macos-arm64", {} ) is None
-    was = os.environ.get( "ERRAND_IN_ENV" )
-    os.environ[ "ERRAND_IN_ENV" ] = "loom-linux-x86_64"
+    was = os.environ.get( "ERRAND_PROTOCOL" )
+    os.environ[ "ERRAND_PROTOCOL" ] = "loom-linux-x86_64"
     try:
         inside = Loaded( [ "linux-x86_64" ] )
         inside.inside = True
         with inside as ( root, envs ):
             assert not ( root / "loom-builders.py" ).exists()
     finally:
-        os.environ.pop( "ERRAND_IN_ENV" )
+        os.environ.pop( "ERRAND_PROTOCOL" )
         if was is not None:
-            os.environ[ "ERRAND_IN_ENV" ] = was
+            os.environ[ "ERRAND_PROTOCOL" ] = was
 
 
 if test( "Skip leaves a platform out, a file that does not read says why, a wrong value is refused" ):
@@ -229,6 +295,50 @@ if test( "what a project needs on top goes in its recipes, per platform" ):
         assert False, "refused"
     except ValueError as err:
         assert "unknown apt" in str( err )
+
+
+if test( "the environments say what they were read from: errand reads them again when one of the files changes" ):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path( tmp ).resolve()
+        _project( root, [ "linux-x86_64" ] )
+        kept = _kept()
+        was = os.environ.pop( "ERRAND_PROTOCOL", None )
+        try:
+            C.reset()
+            read = E.provide( root )
+            assert set( map( Path, read ) ) == { root / "pyproject.toml", root / "loom-builders.py" }, read
+        finally:
+            if was is not None:
+                os.environ[ "ERRAND_PROTOCOL" ] = was
+            _restore( kept )
+        # and nobody is asked to depend on errand for it
+        assert E._siblings( R.Project( root ) ) == ( [ ( "loom", R.loom_checkout().root, "src" ) ] if R.loom_checkout() else [] )
+
+
+if test( "errand is asked in the project, with this loom's environments; without errand, it is said, and only where it is needed" ):
+    import shutil
+    from unittest import mock
+    tmp = Path( tempfile.mkdtemp( prefix = "loom-release-" ) ).resolve()
+    p = _project( tmp, ( "macos-arm64", "linux-x86_64" ) )
+    ( tmp / "loom-builders.py" ).write_text( HEAD + 'builders = Builders( macos_arm64 = Here(), linux_x86_64 = Skip( "no box" ) )\n' )
+    asked = []
+    class Done:
+        returncode = 0
+    with mock.patch.object( R, "run", lambda *a, **k: ( asked.append( ( [ str( x ) for x in a ], k ) ), Done )[ 1 ] ), \
+         mock.patch.object( R, "_errand_program", lambda: "/bin/errand" ):
+        R.cmd_dispatch_wheels( p, "all" )
+    ( words, how ), = asked
+    assert words[ :6 ] == [ "/bin/errand", "--root", str( tmp ), "run", "--env", "loom-macos-arm64" ], words
+    assert words[ -4: ] == [ "python", "-m", "loom.release", "make_wheels" ] and "--pull" in words, words
+    env = how[ "env" ]
+    assert env[ "ERRAND_PROVIDERS" ].split( "," )[ 0 ] == "loom.release.envs:provide" and env[ "ERRAND_DECLARE_PYTHON" ] == sys.executable
+    assert env[ "PYTHONPATH" ].split( os.pathsep )[ 0 ] == str( Path( R.__file__ ).resolve().parents[ 2 ] )
+    with mock.patch.object( shutil, "which", lambda *a, **k: None ):
+        try:
+            R._errand_program()
+            raise AssertionError( "found" )
+        except SystemExit as e:
+            assert "pip install errand-run" in str( e ) and "make_wheels" in str( e )
 
 
 if test( "a project without platforms gets nothing, and its own file has the last word" ):

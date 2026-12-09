@@ -34,7 +34,9 @@ inline XLA_FFI_Error *fail( const XLA_FFI_CallFrame *f, const char *message ) {
     a.struct_size = XLA_FFI_Error_Create_Args_STRUCT_SIZE;
     a.extension_start = nullptr;
     a.message = message;
-    a.errc = std::strncmp( message, refusal, sizeof( refusal ) - 1 ) == 0 ? XLA_FFI_Error_Code_RESOURCE_EXHAUSTED : XLA_FFI_Error_Code_INVALID_ARGUMENT;
+    static constexpr char oom[] = "loom: out of memory on the device ";      // ( an exception of the body, `FfiSource.loom_body_exception` )
+    const bool full = std::strncmp( message, refusal, sizeof( refusal ) - 1 ) == 0 || std::strncmp( message, oom, sizeof( oom ) - 1 ) == 0;
+    a.errc = full ? XLA_FFI_Error_Code_RESOURCE_EXHAUSTED : XLA_FFI_Error_Code_INVALID_ARGUMENT;
     return f->api->XLA_FFI_Error_Create( &a );
 }
 

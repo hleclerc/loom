@@ -3,22 +3,25 @@
 Analysing a call -- lowering its arguments into `CallArg`s, rendering the source, finding the compiled handler -- costs one to
 two milliseconds of Python, whatever the size of the data. A kernel called in a loop on buffers of the same shapes pays it at
 every call for the same answer, and on a card that is often more than the kernel itself. So the pointer drivers ( `PointerFfi`:
-Torch today ) key a call on its FORM -- the code, the shape, dtype, strides and device of each buffer, the axes of each output,
-the settings of the call -- and the first call of a form keeps what the next ones need:
+Torch, numpy, cupy ) key a call on its FORM -- the code, the settings of the call, and the walk of its arguments by `CallForm`:
+the shape, dtype, strides and device of each buffer, the axes of each tensor, the fields of each aggregate -- and the first
+call of a form keeps what the next ones need:
 
     the handler          the compiled entry, already loaded
-    the inputs           which argument goes in which FFI slot, and whether the kernel reads its strides
-    the outputs          the shape and dtype of each buffer to allocate, which argument receives it, and its layout
+    the inputs           which leaf of the walk goes in which FFI slot, and whether the kernel reads its strides
+    the outputs          the shape and dtype of each buffer to allocate, which leaf receives it, and its layout
     the attributes       the integers of the frame ( extents: a function of the shapes, which are in the key )
 
 and nothing of the call's values: the plan holds no buffer, no tensor of the caller's.
 
 A call is only kept when its replay is EXACTLY what the analysis would do, which is checked on the analysis itself and not
-assumed ( `_build` ): every argument is a buffer of the framework read in place, or an unbound output tensor written back in
-place; no count can overflow ( no regrow ), nothing is scratch, nothing is batched or traced, and -- under Torch -- the code has
-no backward ( an autograd node is the analysis's business; numpy and cupy never run one ). Anything else -- an aggregate, a numpy value converted, a mutable -- is analysed every
-time, as before. `LOOM_CALL_PLAN=0` turns the replay off; `LOOM_VERIFY_CALL_PLAN=1` analyses every replayed call again and
-compares what it renders with the plan ( a test of the key ).
+assumed ( `_build` ): every input is a buffer of the framework read in place, every output is written back in place; no count
+can overflow ( no regrow ), nothing is scratch, nothing is batched or traced, and -- under Torch -- the code has no backward
+( an autograd node is the analysis's business; numpy and cupy never run one ). Anything else -- a numpy value converted, a
+fill, a mutable -- is analysed every time, as before. `LOOM_CALL_PLAN=0` turns the replay off; `LOOM_VERIFY_CALL_PLAN=1`
+analyses every replayed call again and compares what it renders with the plan ( a test of the key ).
+
+The Jax driver has its own plans ( `JaxCallPlan` ): eager calls only, same form walk, same head, same table and switches.
 """
 import os
 
@@ -29,65 +32,61 @@ from .. import env
 _plans: dict = {}
 _MAX_PLANS = 512
 
-# what makes a raw scalar a value we can key on as it is
-_SCALARS = ( bool, int, float )
-
-
 def enabled():
     return env.flag( "CALL_PLAN", True )
 
 
-def key_of( name, kernels, args, device, settings, adapter ):
-    """The FORM of a call, hashable -- or `None` when an argument is not one a plan can describe."""
-    from ..calls import Arg, _OUT
+def head_of( name, kernels, device, settings, groups ):
+    """What makes a call's form besides its arguments ( `CallForm` ): its name ( first: `key[ 0 ]` ), the code -- every field of
+    each `FfiCode`, as the render key reads them --, the device, the machine's level, the variables that steer the rendering,
+    the settings of the call and its groups. `None` when the code has a field that is not a plain fact."""
     from ..compilation.FfiCode import FfiCode
     from ..devices import hardware
-    parts = [ name, type( device ).__name__, getattr( device, "device_id", None ), hardware.mask(),
-              _env_snapshot() ]
+    from .render_key import Uncacheable, plain_object
+    head = [ name, type( device ).__name__, getattr( device, "device_id", None ), hardware.mask(), hardware.kernel_mask(),
+             _env_snapshot(), settings, tuple( ( g, tuple( m.items() ) ) for g, m in ( groups or {} ).items() ) ]
     for k in kernels:
         if type( k ) is not FfiCode:
             return None
-        parts.append( _code_key( k ) )
-    parts.append( settings )
-    ids = {}
-    for key, value in args.items():
-        if isinstance( value, Arg ):
-            if value.kind != _OUT or value.members or value.excluded:
-                return None
-            sig = _output_key( value.value, ids )
-            if sig is None:
-                return None
-            parts.append( ( key, "out", tuple( sorted( value.capacities.items() ) ), sig ) )
-            continue
-        sig = adapter.signature( value )
-        if sig is None:
+        try:
+            head.append( plain_object( k ) )
+        except Uncacheable:
             return None
-        parts.append( ( key, sig ) )
-    try:
-        res = tuple( parts )
-        hash( res )
-        return res
-    except TypeError:
-        return None
+    return tuple( head )
 
 
-def find( name, kernels, args, device, nb_items, batch_alignment, has_dynamic_capacity, failures, adapter ):
-    """`( key, plan )` of a call about to be made: `plan` a `_Plan` to replay, `None` ( a form that is not replayed, or no key:
-    the call is analysed ) or `False` ( a form never seen: the call is analysed, then `record`ed under `key` )."""
+def find( name, kernels, data, lowering, device, nb_items, batch_alignment, has_dynamic_capacity, failures, adapter ):
+    """`( key, plan, leaves )` of a call about to be made, `data` and `lowering` what `lower_args` gives ( the data, then
+    `( outputs, scratches, unbound, capacities, groups, exceptions )` ): `plan` a `_Plan` to replay, `None` ( a form that is
+    not replayed, or no key: the call is analysed ) or `False` ( a form never seen: the call is analysed, then `record`ed
+    under `key` ). `leaves`: the arguments by path ( `CallForm` ), aggregates' members included."""
     if not enabled():
-        return None, None
+        return None, None, None
     from . import framework_defaults
+    from .CallForm import form
+    output_paths, scratch_paths, input_exceptions, capacities, groups, output_exceptions = lowering
     settings = ( nb_items, batch_alignment, bool( has_dynamic_capacity ), tuple( sorted( ( failures or {} ).items() ) ),
                  str( framework_defaults.ftype() ), str( framework_defaults.itype() ) )
-    key = key_of( name, kernels, args, device, settings, adapter )
-    return key, ( None if key is None else lookup( key ) )
+    head = head_of( name, kernels, device, settings, groups )
+    if head is None:
+        return None, None, None
+    walked = form( data, output_paths, scratch_paths, input_exceptions, capacities, output_exceptions, array_form = adapter.signature )
+    if walked is None:
+        return None, None, None
+    parts, leaves = walked
+    key = ( name, head, parts )
+    try:
+        hash( key )
+    except TypeError:
+        return None, None, None
+    return key, lookup( key ), leaves
 
 
-def replay( plan, data, device, adapter, code, analyse ):
-    """Run `plan` on `data` ( `lower_args`'s ): `True` when the call is done, `False` when the error buffer says something only
+def replay( plan, leaves, device, adapter, code, analyse ):
+    """Run `plan` on `leaves` ( `find`'s ): `True` when the call is done, `False` when the error buffer says something only
     the analysis can act on ( the caller then takes the long way ). `analyse()`: the analysis of this call, made only to check
     the plan ( `LOOM_VERIFY_CALL_PLAN=1` )."""
-    if not plan.run( data, device, adapter ):
+    if not plan.run( leaves, device, adapter ):
         return False
     if plan.source is not None:
         verify( plan, code, analyse(), device )
@@ -99,24 +98,29 @@ def lookup( key ):
     return _plans.get( key, False )
 
 
-def record( key, code, ca, data, device, prefix, adapter, failures, forward_only = False ):
+def record( key, code, ca, leaves, device, prefix, adapter, failures, forward_only = False ):
     """Keep what the call that has just run under `key` derived, if it can be replayed. `forward_only`: the driver never runs
     a backward ( numpy, cupy ), so a code that has one is replayed like any other."""
-    plan = _build( code, ca, data, device, prefix, adapter, failures, forward_only )
+    store( key, _build( code, ca, leaves, device, prefix, adapter, failures, forward_only ) )
+
+
+def store( key, plan ):
+    """`plan` ( or `None`: a form not to replay ) under `key`, the oldest plan going when there are too many."""
     if len( _plans ) >= _MAX_PLANS:
         del _plans[ next( iter( _plans ) ) ]
     _plans[ key ] = plan
 
 
 class _Plan:
-    __slots__ = ( "entry", "in_paths", "strided", "out_specs", "out_targets", "attrs", "errors_ret", "checked", "call_name",
+    __slots__ = ( "entry", "in_paths", "in_kinds", "strided", "out_specs", "out_targets", "attrs", "errors_ret", "checked", "call_name",
                   "failures", "source" )
 
-    def run( self, data, device, adapter ):
-        """The call, replayed on `data` ( path -> value, as `lower_args` gives it ): writes the outputs back, and returns
-        `False` when the error buffer says something the analysis has to handle ( the caller then runs the call again, the
-        long way ), `True` otherwise."""
-        outs = launch( self.entry, [ data[ p ] for p in self.in_paths ], self.strided, self.out_specs, self.attrs, device, adapter )
+    def run( self, leaves, device, adapter ):
+        """The call, replayed on `leaves` ( path -> argument, `CallForm`'s ): writes the outputs back, and returns `False` when
+        the error buffer says something the analysis has to handle ( the caller then runs the call again, the long way ),
+        `True` otherwise. An input is a raw array as it is given, or the buffer of a loom tensor."""
+        values = [ leaves[ p ] if raw else leaves[ p ].storage.buffer for p, raw in zip( self.in_paths, self.in_kinds ) ]
+        outs = launch( self.entry, values, self.strided, self.out_specs, self.attrs, device, adapter )
         if self.checked:
             from ..tensor.host import to_host
             from .CallArg_Errors import KernelFailure, failure_message
@@ -130,7 +134,7 @@ class _Plan:
                 return False
         for ( path, layout ), out in zip( self.out_targets, outs ):
             if path is not None:
-                data[ path ].set_raw( out, layout = layout )
+                leaves[ path ].set_raw( out, layout = layout )
         return True
 
 
@@ -139,29 +143,38 @@ def launch( *args ):
     return launch( *args )
 
 
-def _build( code, ca, data, device, prefix, adapter, failures, forward_only ):
+def _build( code, ca, leaves, device, prefix, adapter, failures, forward_only ):
     """The plan of the call `ca` has just described, or `None` when replaying it would not be exactly what the analysis does."""
     from .CallArg_Errors import CallArg_Errors
     from .CallArg_Tensor import CallArg_Tensor
     from .PointerFfi import prepare
-    if ( code.has_backward and not forward_only ) or ca.error_vars or ca.scratch_buffers or ca.batch_axes:
+    if ( code.has_backward and not forward_only ) or ca.error_vars or ca.scratch_buffers or ca.batch_axes or ca.declared_batch_size:
         return None
     entry, inputs, outputs, attrs = prepare( code, ca, device, prefix )
     plan = _Plan()
     plan.entry, plan.attrs = entry, attrs
-    plan.in_paths, plan.strided = [], []
+    plan.in_paths, plan.in_kinds, plan.strided = [], [], []
     for b in inputs:
-        # read in place, as given: the analysis handed the kernel the very value the caller passed ( no conversion )
-        if type( b ) is not CallArg_Tensor or b.path not in data or b.jax_input_array() is not data[ b.path ] or b.inst.is_fill:
+        # read in place, as given: the analysis handed the kernel the very value the caller passed ( no conversion ) -- a raw
+        # array, or the buffer of a loom tensor ( an aggregate's member too )
+        if type( b ) is not CallArg_Tensor or b.inst.is_fill:
+            return None
+        leaf = leaves.get( b.path )
+        if leaf is b.inst:
+            raw = False
+        elif leaf is not None and b.jax_input_array() is leaf:
+            raw = True
+        else:
             return None
         plan.in_paths.append( b.path )
+        plan.in_kinds.append( raw )
         plan.strided.append( bool( getattr( b, "runtime_strides", False ) ) )
     plan.out_specs, plan.out_targets, plan.errors_ret = [], [], -1
     for i, b in enumerate( outputs ):
         if type( b ) is CallArg_Errors:
             plan.errors_ret = i
             plan.out_targets.append( ( None, None ) )
-        elif type( b ) is CallArg_Tensor and data.get( b.path ) is b.inst:
+        elif type( b ) is CallArg_Tensor and leaves.get( b.path ) is b.inst:
             plan.out_targets.append( ( b.path, None if b.layout.is_identity else b.layout ) )
         else:
             return None
@@ -194,40 +207,3 @@ def _env_snapshot():
         prefixes = ( b"LOOM_", b"SDOT_" ) if data and isinstance( next( iter( data ) ), bytes ) else ( "LOOM_", "SDOT_" )
         return tuple( sorted( ( k, v ) for k, v in data.items() if k.startswith( prefixes ) ) )
     return tuple( sorted( ( k, v ) for k, v in os.environ.items() if k.startswith( ( "LOOM_", "SDOT_" ) ) ) )
-
-
-_code_keys: dict = {}
-
-
-def _code_key( k ):
-    """An `FfiCode`, by its fields ( all of them: what it renders can read any )."""
-    def frozen( v ):
-        if isinstance( v, dict ):
-            return tuple( sorted( ( a, frozen( b ) ) for a, b in v.items() ) )
-        if isinstance( v, ( list, tuple ) ):
-            return tuple( frozen( x ) for x in v )
-        return v if isinstance( v, ( str, int, float, bool, type( None ) ) ) else str( v )
-    return ( type( k ).__name__, frozen( vars( k ) ) )
-
-
-def _output_key( t, ids ):
-    """An unbound output tensor, by its class, dtype, device and axes -- identities ( an axis or a count two outputs share )
-    numbered in order of appearance, and the extents' values."""
-    from ..tensor.Axis import Axis
-    from ..tensor.Tensor import Tensor
-    from ..tensor.storage import Unbound
-    if not isinstance( t, Tensor ) or type( t.storage ) is not Unbound or t.storage.buffer is not None:
-        return None
-    axes = []
-    for axis in t.axes:
-        if type( axis ) is not Axis or axis.step != 1 or axis.is_batch or axis.lo.coeffs:
-            return None
-        terms = []
-        for sym, coeff in axis.hi.coeffs.items():
-            terms.append( ( ids.setdefault( id( sym ), len( ids ) ), type( sym ).__name__, coeff ) )
-        extent = axis.max
-        if extent is None:
-            return None
-        axes.append( ( ids.setdefault( id( axis.axis_id ), len( ids ) ), axis.axis_id.name, bool( getattr( axis, "inferred", False ) ),
-                       axis.lo.offset, axis.hi.offset, tuple( terms ), extent ) )
-    return ( type( t ).__name__, str( t.dtype ), t._dtype_pinned, str( t.device ), getattr( t, "item_alignment_bytes", 0 ), tuple( axes ) )

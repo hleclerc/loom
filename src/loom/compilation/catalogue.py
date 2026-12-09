@@ -39,11 +39,11 @@ There is nothing to record and nothing to compile elsewhere. The program that ex
 `python -m sdot.catalogue`) is a Python script, and the loops on the hardware belong to it:
 
     from loom import catalogue, hardware
-    with catalogue.collect( "my_package/_catalogue" ):
+    with catalogue.collect( out ):
         for run in hardware.runs():              # each device present, as each architecture it can behave as
             with hardware.behave_as( run ):
                 exercise_the_package()           # whatever triggers the kernels
-    print( catalogue.report( "my_package/_catalogue" ) )
+    print( catalogue.report( out ) )
 
 While a catalogue is being collected, every kernel the program triggers is compiled (the catalogue is not consulted)
 and its library is copied under the tag of the architecture the device behaves as. The hardware that decides things in
@@ -113,16 +113,31 @@ def key( source: str, sources, flavor: str = "" ) -> str:
 
 # ── serving ─────────────────────────────────────────────────────────────────
 
-# The catalogue of a package: `<package>/kernel-catalogue/<tag>/<key>.so`. Not `catalogue/`: the module that builds it is
-# usually `<package>/catalogue.py`. Tagged as a cache ( CACHEDIR.TAG ) when collected: a sync of a checkout leaves it alone
+# The catalogue of an INSTALLED package: `<package>/kernel-catalogue/<tag>/<key>.so`, put there by its wheel and by nothing else.
+# Not `catalogue/`: the module that builds it is usually `<package>/catalogue.py`.
 DIRECTORY = "kernel-catalogue"
+
+
+def collected_dir( package: str ) -> Path:
+    """Where the catalogue of `package` is collected on this machine ( `build` ), before it goes into a wheel: in loom's cache,
+    never in the sources -- a checkout would serve it, and its headers move."""
+    import platform
+    from . import cache_root
+    return cache_root() / "catalogues" / package / f"{ sys.platform }-{ platform.machine().lower() }"
+
+
+def in_sources( root ) -> bool:
+    """Whether `root` is a package's catalogue in its SOURCES: `kernel-catalogue` of a package whose project is right above ( `src/pkg`,
+    or `pkg` ). A loom of before collected it there."""
+    root = Path( root ).resolve()
+    return root.name == DIRECTORY and any( ( d / "pyproject.toml" ).is_file() for d in root.parents[ 1:3 ] )
 
 
 def register_catalogue( root ):
     """Add a catalogue directory (`<root>/<tag>/<key>.so`). Called by the package that ships one (`sdot/__init__.py`);
-    a missing directory is not an error -- a checkout has none."""
+    a missing directory is not an error -- a checkout has none, and one that is in the sources all the same is not served."""
     root = Path( root )
-    if root.is_dir() and root not in _roots:
+    if root.is_dir() and root not in _roots and not in_sources( root ):
         _roots.append( root )
 
 
@@ -176,6 +191,27 @@ def lookup( source: str, sources, device, flavor: str = "" ):
                 from .Compiler import load_library
                 lib = _loaded_libs[ path ] = load_library( path )
             return lib, getattr( lib, _HANDLER_SYMBOL )
+    return None
+
+
+def lookup_unit( stem: str, device ):
+    """The library of the unit `stem` that a catalogue holds for the architecture the device behaves as, or None.
+
+    A kernel the catalogue does not hold ( a call of another shape than the collected ones: another axis name, an absent
+    argument ) is compiled -- but the units it links are the ones the collected kernels linked, and they are often the heavy
+    part of it ( a solver, one per dimension and type, behind light handlers ). A unit WRITTEN BY THE PROGRAM ( `FfiModule` )
+    has its content in its name ( `stem` ), as a kernel's key has its source: its library, published beside the kernels that
+    linked it, is taken from the catalogue instead of compiled again. A unit of a file of the package ( `sources` ) is not:
+    its name does not say its defines."""
+    if _collecting is not None or policy() == "compile" or not _roots:
+        return None
+    tag = device.current_catalogue_tag()
+    if tag is None:
+        return None
+    for root in _roots:
+        hits = sorted( ( root / tag ).glob( f"*loom_unit_{ stem }_*{ library_suffix() }" ) )
+        if hits:
+            return hits[ 0 ]
     return None
 
 
@@ -423,7 +459,7 @@ def build( package: str, usage, targets = None, levels = None, tolerance: float 
         loom.catalogue.build( "my_package", usage )
 
     `usage` is run on every piece of hardware present, as every architecture it can behave as; the kernels it compiles are
-    collected into `<package>/kernel-catalogue/`. The loops of `loom.bench_loop` are timed on every run, which decides
+    collected into loom's cache ( `collected_dir` ), from which `loom.release` puts them in the wheel. The loops of `loom.bench_loop` are timed on every run, which decides
     which architecture each kernel runs as (`<package>/choices/`); what no machine will ask for is then removed (`prune`),
     unless `LOOM_CATALOGUE_PRUNE=0`: several builds into the same directory ( one per framework ) prune once, after the last.
     The places are the package's, the hardware is what is present.
@@ -447,7 +483,7 @@ def build( package: str, usage, targets = None, levels = None, tolerance: float 
     from ..drivers.Framework import UnsupportedDevice
     from .. import choices
     base = Path( find_spec( package ).submodule_search_locations[ 0 ] )
-    out, chosen = base / DIRECTORY, base / "choices"
+    out, chosen = collected_dir( package ), base / "choices"
     from ..devices.Device import Device
     families = { kind: Device.factory( kind ).catalogue_targets() for kind in { r.device.split( ":" )[ 0 ] for r in hardware.runs() } }
     if targets is not None:
@@ -475,6 +511,8 @@ def build( package: str, usage, targets = None, levels = None, tolerance: float 
         if target == Device.factory( device ).real_target():
             print( f"{ name } on { device }: { target } -> { use }   ( mean time relative to the best: { ', '.join( f'{ t } { s:.3f}' for t, s in scores.items() ) } )" )
     choices.register_choices( chosen )
+    from . import cache_journal
+    cache_journal.record_create( out, [ out ] )             # in the cache, and said to be
     if not env.flag( "CATALOGUE_PRUNE", True ):
         # several builds into the same `out` ( one per framework, `loom.release make_kernels` ): each one measures the choices
         # again, and a later one may send a kernel back to a level an earlier prune emptied -- the caller prunes once, at the end

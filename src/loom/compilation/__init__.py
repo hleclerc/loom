@@ -30,8 +30,19 @@ def register_include_root( path ):
 
 
 def include_roots() -> list:
-    """The `-I` roots of the HAND-WRITTEN C++ (loom's, then the registered ones), in order."""
+    """The roots of the HAND-WRITTEN C++ (loom's, then the registered ones), in order, where they are: what a lookup reads. The
+    compiler is given their copies ( `compile_roots`, `mirror.py` )."""
     return [ loom_include_root(), *_registered_include_roots ]
+
+
+def compile_roots() -> list:
+    """The `-I` roots of the hand-written C++ as the compiler is given them: the build directory's copy of each ( `mirror.py` ),
+    the same path whatever checkout they come from, so that two copies of the same sources share their kernels."""
+    from .mirror import mirror_of, compile_path
+    mirror_of( loom_include_root(), "loom-include" )
+    for r in _registered_include_roots:
+        mirror_of( r )
+    return [ compile_path( r ) for r in include_roots() ]
 
 
 def cpp_include_root():
@@ -39,23 +50,6 @@ def cpp_include_root():
     if _registered_include_roots:
         return _registered_include_roots[ 0 ]
     return loom_include_root()
-
-
-def _is_writable_dir( path: Path ):
-    """Return True if `path` can be created and written into.
-
-    We don't trust a mere `os.access(..., os.W_OK)` check: it lies on some
-    platforms (notably Windows, and read-only network/overlay mounts), so we
-    actually try to create the directory and write a probe file into it.
-    """
-    try:
-        path.mkdir( parents = True, exist_ok = True )
-        probe = path / f".write_probe_{ os.getpid() }"
-        probe.write_text( "ok" )
-        probe.unlink()
-        return True
-    except OSError:
-        return False
 
 
 def build_dir():
@@ -90,54 +84,68 @@ def _resolve_build_dir( override ):
     return path
 
 
-CACHEDIR_TAG = "CACHEDIR.TAG"
-CACHEDIR_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
-_tagged = set()
-
-
 def tag_as_cache( directory ):
     """Write a `CACHEDIR.TAG` ( https://bford.info/cachedir/ ) in `directory` if it has none: what it holds is regenerated,
     and a tool that copies or backs up a tree leaves it alone -- errand's sync among them, which then never sends it, never
     removes it, never reports it as a change. Best effort: a directory we cannot write in is left as it is."""
     directory = Path( directory )
-    if directory in _tagged:
-        return
-    _tagged.add( directory )
-    tag = directory / CACHEDIR_TAG
+    if directory not in _tagged:
+        _tagged.add( directory )
+        if alone := _alone():
+            alone.tag( directory )
+            return
+        try:                                     # ( see `_alone` )
+            if not ( directory / "CACHEDIR.TAG" ).exists():
+                ( directory / "CACHEDIR.TAG" ).write_text( "Signature: 8a477f597d28d172789f06886806bc55\n# written by loom\n" )
+        except OSError:
+            pass
+
+
+_tagged = set()
+_cannot_write = set()
+
+
+def _alone():
+    """What errand's Python does by itself. TO REMOVE once every errand in use has it: a run is handed the Python of the program that
+    launched it, which may be older than the `errand-lib` loom depends on. None then; `$ERRAND_CACHES` is there, being in a run."""
     try:
-        if not tag.exists():
-            tag.write_text( f"{ CACHEDIR_SIGNATURE }\n# written by loom: compiled kernels, regenerated when missing\n" )
+        from errand import alone
+    except ImportError:
+        return None
+    return alone
+
+
+def _can_write( path: Path ) -> bool:
+    if alone := _alone():
+        return alone.can_write( path )
+    try:
+        path.mkdir( parents = True, exist_ok = True )
     except OSError:
-        pass
+        return False
+    return os.access( path, os.W_OK | os.X_OK )
 
 
 def cache_root() -> Path:
-    """The first writable user cache directory: `LOOM_CACHE_DIR` if set, otherwise `$ERRAND_CACHES/loom` for a run
-    under errand ( the caches of the place it runs on, see errand's ADR 0019 ), otherwise the platform convention
-    (`~/.cache/loom`, `~/Library/Caches/loom`, `%LOCALAPPDATA%/loom/cache`), then `/tmp` as a last resort. Tagged as a
-    cache ( `tag_as_cache` )."""
-    candidates = []
+    """Where loom keeps what it can make again: `LOOM_CACHE_DIR` if set, otherwise what errand's Python gives a library
+    ( `errand.library_cache` ): in a run, the caches of the place it runs on ( `$ERRAND_CACHES/loom`, errand's ADR 0019 ); by hand, the
+    user's own (`~/.cache/loom`, `~/Library/Caches/loom`, `%LOCALAPPDATA%/loom/cache`), else a temporary directory of this user's alone:
+    what is loaded from a cache is code. Tagged as a cache. A `LOOM_CACHE_DIR` that cannot be written is said, once."""
     override = env.var( "CACHE_DIR" )
     if override:
-        candidates.append( Path( override ).expanduser() )
-    if os.environ.get( "ERRAND_CACHES" ):
-        candidates.append( Path( os.environ[ "ERRAND_CACHES" ] ) / "loom" )
-    if sys.platform == "darwin":
-        candidates.append( Path.home() / "Library" / "Caches" / "loom" )
-    elif os.name == "nt":
-        base = os.getenv( "LOCALAPPDATA" ) or str( Path.home() / "AppData" / "Local" )
-        candidates.append( Path( base ) / "loom" / "cache" )
-    else:
-        xdg = os.getenv( "XDG_CACHE_HOME" )
-        candidates.append( ( Path( xdg ) if xdg else Path.home() / ".cache" ) / "loom" )
-    if os.name != "nt":
-        uid = os.getuid() if hasattr( os, "getuid" ) else "shared"
-        candidates.append( Path( "/tmp" ) / f"loom-cache-{ uid }" )
-    for p in candidates:
-        if _is_writable_dir( p ):
-            tag_as_cache( p )
-            return p
-    raise RuntimeError( "loom : could not find a writable cache directory. Set LOOM_CACHE_DIR to an explicit writable path." )
+        path = Path( override ).expanduser()
+        if _can_write( path ):
+            tag_as_cache( path )
+            return path
+        if path not in _cannot_write:
+            _cannot_write.add( path )
+            print( f"loom: { path } ( LOOM_CACHE_DIR ) cannot be written: looking for another cache", file = sys.stderr )
+    if alone := _alone():
+        return alone.library_cache( "loom" )
+    if given := os.environ.get( "ERRAND_CACHES" ):
+        if _can_write( Path( given ) / "loom" ):
+            tag_as_cache( Path( given ) / "loom" )
+            return Path( given ) / "loom"
+    raise RuntimeError( "this errand is older than the errand-lib loom needs: update it, or set LOOM_CACHE_DIR" )
 
 
 def include_dirs( externals = () ) -> list:
@@ -146,7 +154,7 @@ def include_dirs( externals = () ) -> list:
     kernel asks for (`externals.py`, downloaded at the first request)."""
     from .generated_headers import include_root
     from .externals import external_include_dirs
-    return [ *include_roots(), include_root(), *external_include_dirs( externals ) ]
+    return [ *compile_roots(), include_root(), *external_include_dirs( externals ) ]
 
 
 from .externals import register_external as register_external

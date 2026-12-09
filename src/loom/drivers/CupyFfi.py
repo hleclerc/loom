@@ -46,7 +46,7 @@ class CupyAdapter( PointerAdapter ):
         return Operand( x.data.ptr, x.shape, x, itemsize = x.itemsize )
 
     def signature( self, x ):
-        """The FORM of `x` for a call plan ( `CallPlan.key_of` ): a plain array's dtype, shape, strides and card."""
+        """The FORM of `x` for a call plan ( `CallForm.form` ): a plain array's dtype, shape, strides and card."""
         if type( x ) is not cupy.ndarray:
             return None
         return ( "cupy", x.dtype.str, x.shape, x.strides, x.device.id )

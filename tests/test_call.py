@@ -441,6 +441,37 @@ if test( "a_failure_record_raises_with_the_message_of_the_call" ):
             assert "the seed 42 is past the limit" in str( e ), str( e )
 
 
+if test( "a_body_that_throws_fails_the_call" ):
+    need( "cpu" )       # the body is host code: it throws where it runs
+    # a C++ exception out of a body ( a library's `throw`, a device runtime that reports through one ) must never leave
+    # the handler: past the C boundary it is undefined behaviour ( a crash in the framework's frames ). The generated
+    # handler catches it and fails the call with its text; "out of memory" in that text makes it a RESOURCE_EXHAUSTED,
+    # as a refused scratch is, with what to do about it.
+    def run( x, which ):
+        res = RealTensor[ Axis( ShapeVar( 4 ), name = "num_throw" ) ]()
+        loom.ffi_call(
+            "test_call_throw",
+            FfiCode.inline( "if ( SI( args.inputs.which ) == 1 ) throw std::runtime_error( \"bad input 42\" );\n"
+                            "    if ( SI( args.inputs.which ) == 2 ) throw std::runtime_error( \"device: out of memory\" );\n"
+                            "    if ( SI( args.inputs.which ) == 3 ) throw 7;\n"
+                            "    args.outputs.res.fill_with( queue, 1.0 );", includes = [ "stdexcept" ] ),
+            x = x, which = IntTensor( which ), res = loom.out( res ) )
+        return res.raw
+
+    assert float( run( 1.0, 0 ).sum() ) == 4
+    for which, texts in ( ( 1, [ "the kernel's body raised: bad input 42" ] ),
+                          ( 2, [ "RESOURCE_EXHAUSTED", "out of memory on the device", "device: out of memory" ] ),
+                          ( 3, [ "not a std::exception" ] ) ):
+        try:
+            run( 1.0, which )
+            raise AssertionError( "an exception went through" )
+        except AssertionError:
+            raise
+        except Exception as e:
+            for t in texts:
+                assert t in str( e ), ( t, str( e ) )
+
+
 if test( "der" ):
     need( "grad" )
     # a differentiable call: `code` computes the output, `backward` the input gradients. The
@@ -479,6 +510,26 @@ if test( "der" ):
     # backward: d( 2 * inp + 100 ) / d inp = 2
     g = loom.grad( fwd_of )( loom.array( 17.0 ) )
     assert float( g ) == 2
+
+
+if test( "der_reads_the_attributes_of_the_call" ):
+    need( "grad" )
+    # a bare `int` crosses as an FFI attribute ( `CallArg_Attr` ): the backward reads it as the forward does, under the same name
+    forward = FfiCode.per_item( code = "outputs.out = SI( inputs.scale ) * inputs.inp;" )
+    backward = FfiCode.per_item( """
+            if ( ! grad_of_outputs.out.surely_null && grad_of_inputs.inp.is_valid )
+                grad_of_inputs.inp = SI( inputs.scale ) * grad_of_outputs.out;
+        """, computed_grads = "computed_grads.inp_from_out = true;" )
+    def scaled( x, scale ):
+        inp = RealTensor()
+        inp.set( x )
+        out = RealTensor()
+        loom.ffi_call( "test_call_der_attr", forward, backward, out = loom.out( out ), inp = inp, scale = scale )
+        return out.raw
+
+    assert float( scaled( loom.array( 2.0 ), 3 ) ) == 6
+    assert float( loom.grad( lambda x: scaled( x, 3 ) )( loom.array( 2.0 ) ) ) == 3
+    assert float( loom.grad( lambda x: scaled( x, 5 ) )( loom.array( 2.0 ) ) ) == 5
 
 
 if test( "der_symbolic_zero" ):
@@ -1218,3 +1269,52 @@ if test( "writes_and_reads_say_the_same_thing_from_both_ends" ):
         except ValueError:
             pass
     print( "writes and reads: same call, and both lists are checked" )
+
+
+if test( "an_argument_is_brought_up_to_date_before_the_call" ):
+    # `ffi_before_call` on the class of a top-level argument runs before the call reads it: a member left stale by a setter
+    # ( here `total`, the sum of `values` ) is redone there, and only when a call actually takes the object.
+    class Summed( Aggregate ):
+        values : RealTensor[ "num_value" ]
+        total  : RealTensor[ "num_one" ]
+        num_value : Axis[ "nb_values" ]
+        num_one   : Axis[ "nb_ones" ]
+        nb_values : ShapeVar
+        nb_ones   : ShapeVar
+
+        def ffi_before_call( self ):
+            if self.stale:
+                self.redone += 1
+                self.total = loom.ffi_call(
+                    "test_call_before_total",
+                    FfiCode.inline( code = """
+                    double s = 0;
+                    for ( SI i = 0; i < SI( args.inputs.values.shape( 0 ) ); ++i ) s += args.inputs.values( i );
+                    args.outputs.total( 0 ) = s;
+                    """ ),
+                    values = self.values,
+                    total = loom.out( RealTensor[ Axis( ShapeVar( 1 ), name = "num_one" ) ]() ),
+                    has_dynamic_capacity = False,
+                ).raw
+                self.stale = False
+
+    s = Summed( values = RealTensor[ Axis( ShapeVar( 3 ), name = "num_value" ) ]( [ 1.0, 2.0, 3.0 ] ),
+                total = RealTensor[ Axis( ShapeVar( 1 ), name = "num_one" ) ]( [ 0.0 ] ) )
+    s.stale, s.redone = True, 0
+    res = loom.ffi_call(
+        "test_call_before_read",
+        FfiCode.inline( code = "args.outputs.res( 0 ) = args.inputs.s.total( 0 );" ),
+        s = s,
+        res = loom.out( RealTensor[ Axis( ShapeVar( 1 ), name = "num_res" ) ]() ),
+        has_dynamic_capacity = False,
+    )
+    assert host( res.raw ).tolist() == [ 6.0 ], host( res.raw )
+    assert s.redone == 1
+    loom.ffi_call(                                         # ( up to date: not redone )
+        "test_call_before_read",
+        FfiCode.inline( code = "args.outputs.res( 0 ) = args.inputs.s.total( 0 );" ),
+        s = s,
+        res = loom.out( RealTensor[ Axis( ShapeVar( 1 ), name = "num_res" ) ]() ),
+        has_dynamic_capacity = False,
+    )
+    assert s.redone == 1

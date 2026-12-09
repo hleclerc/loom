@@ -125,6 +125,33 @@ if test( "a_deleted_output_is_rebuilt" ):
     assert k.build().exists()
 
 
+if test( "a_kernel_whose_own_objects_are_gone_is_served_as_long_as_nothing_moved" ):
+    k = _Kernel()
+    lib = k.build()
+    objects = list( k.work.glob( "*.o" ) )
+    assert objects
+    for o in objects:
+        o.unlink()
+    before = lib.stat().st_mtime_ns
+    counter, restore = _count_ninja_runs()
+    try:
+        for verify in ( "0", "1" ):                  # ( the verification has nothing to verify: ninja would make them again )
+            os.environ[ "LOOM_VERIFY_FAST_PATH" ] = verify
+            k.build()
+        assert counter[ "runs" ] == 0 and lib.stat().st_mtime_ns == before and not list( k.work.glob( "*.o" ) )
+    finally:
+        restore()
+        del os.environ[ "LOOM_VERIFY_FAST_PATH" ]
+    # something moved: all of it is made again
+    _touch_later( k.used, "#define FP_VALUE 4\n" )
+    assert k.build().stat().st_mtime_ns > before and list( k.work.glob( "*.o" ) )
+    # the library itself is no intermediate
+    for o in k.work.glob( "*.o" ):
+        o.unlink()
+    lib.unlink()
+    assert k.build().exists()
+
+
 if test( "the_verification_mode_agrees_with_ninja" ):
     k = _Kernel()
     k.build()

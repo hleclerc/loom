@@ -32,7 +32,7 @@ import sys
 
 import numpy
 
-from ..compilation import include_roots, journal, make_library
+from ..compilation import compile_roots, journal, make_library
 from ..compilation.build import KernelDir
 from ..util.encode_base_62 import encode_base_62
 from ..compilation.externals import externals_of
@@ -68,8 +68,8 @@ class _CallFrame( ctypes.Structure ):
 
 def shim_include_dir() -> str:
     """The directory holding our `xla/ffi/api/ffi.h`, `-isystem` so it is the one `#include` finds."""
-    from ..compilation import loom_include_root
-    return str( loom_include_root() / "loom" / "support" / "numpy_ffi" )
+    from ..compilation import compile_roots
+    return str( compile_roots()[ 0 ] / "loom" / "support" / "numpy_ffi" )
 
 
 def _lib_suffix() -> str:
@@ -88,7 +88,7 @@ def _load( source: str, device, prefix: str, sources, code_name, signature, head
     # the key is what changes the binary: the source, how it is compiled -- and WHICH FFI it is
     # compiled against, so a pointer-FFI kernel never collides with a Jax one of the same text.
     # and the generated headers it was rendered with (`JaxFfi.compile_and_register`)
-    name = "np_" + prefix + encode_base_62( f"{ source }|{ sources }|{ device.compiler.build_signature }|{ include_roots() }|numpy_ffi_regrow"
+    name = "np_" + prefix + encode_base_62( f"{ source }|{ sources }|{ device.compiler.build_signature }|{ compile_roots() }|numpy_ffi_regrow"
                                             + headers_key( headers ) )
     if name in _loaded:
         journal.record_reuse()
@@ -334,7 +334,16 @@ def _enter( entry, frame, device, adapter ):
     finally:
         adapter.order_after( device )
     if error:
-        raise RuntimeError( ctypes.string_at( error ).decode( errors = "replace" ) )
+        raise RuntimeError( _status_of( ctypes.string_at( error ).decode( errors = "replace" ) ) )
+
+
+# what XLA reports as RESOURCE_EXHAUSTED ( `ffi_raw.h`'s `fail` reads the same prefixes ): a full pool or device
+_EXHAUSTED = ( "loom: the scratch pool refused ", "loom: out of memory on the device " )
+
+
+def _status_of( message ):
+    """`message` as Jax gives it for the same failure: a memory that is full reads `RESOURCE_EXHAUSTED: ...` under every driver."""
+    return "RESOURCE_EXHAUSTED: " + message if message.startswith( _EXHAUSTED ) else message
 
 
 def prepare( code, ca, device, prefix ):

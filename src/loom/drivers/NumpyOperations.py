@@ -244,13 +244,14 @@ class NumpyOperations:
 
         # a call of a form already analysed is REPLAYED ( see `CallPlan` ): no analysis, no rendering, the same handler
         ffi = self._ffi()
-        plan_key, plan = CallPlan.find( name, kernels, args, device, nb_items, batch_alignment, has_dynamic_capacity, failures, ffi._adapter )
-
         kwargs, output_attributes, scratch_attributes, input_exceptions, output_capacities, groups, returns, output_exceptions = lower_args( args )
+        plan_key, plan, leaves = CallPlan.find( name, kernels, kwargs, ( output_attributes, scratch_attributes, input_exceptions, output_capacities,
+                                                                         groups, output_exceptions ),
+                                                device, nb_items, batch_alignment, has_dynamic_capacity, failures, ffi._adapter )
         code = Kernels( name, *kernels )
         prefix = name + "_"
         analyse = lambda: CallArgsAnalysis( kwargs, device, output_attributes, output_capacities, output_exceptions, input_exceptions, batch_alignment, scratch_attributes, groups, name, nb_items )
-        if plan and CallPlan.replay( plan, kwargs, device, ffi._adapter, code, analyse ):
+        if plan and CallPlan.replay( plan, leaves, device, ffi._adapter, code, analyse ):
             return returned( returns )
 
         output_capacities = dict( output_capacities )   # ours to grow: the caller's dict is not ours to touch
@@ -265,7 +266,7 @@ class NumpyOperations:
             overflows = ca.capacity_overflows() if ca.errors.checked else None
             if not overflows:
                 if plan is False:
-                    CallPlan.record( plan_key, code, ca, kwargs, device, prefix, ffi._adapter, failures, forward_only = True )
+                    CallPlan.record( plan_key, code, ca, leaves, device, prefix, ffi._adapter, failures, forward_only = True )
                 return returned( returns )
 
             if env.flag( "DEBUG_CAPACITY" ):
